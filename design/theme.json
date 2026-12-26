@@ -1,0 +1,193 @@
+{
+  "name": "EasyTier NSH Grass-Green",
+  "cssVars": {
+    "theme": {
+      "radius": "10px",
+      "radius-card": "12px",
+      "radius-hero": "16px",
+      "radius-mobile-card": "20px",
+      "radius-inset": "8px",
+      "radius-control": "6px",
+      "radius-sheet": "16px",
+      "font-mono": "'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace"
+    },
+    "light": {
+      "background": "#f6f6f9",
+      "foreground": "#101319",
+      "card": "#ffffff",
+      "card-foreground": "var(--foreground)",
+      "card-border": "rgba(16, 19, 25, 0.07)",
+      "mobile-background": "#f2f2f7",
+      "mobile-card": "#ffffff",
+      "glass-surface": "rgba(255, 255, 255, 0.82)",
+      "popover": "#f8f8fb",
+      "popover-foreground": "var(--foreground)",
+      "primary": "#c6ef6a",
+      "primary-foreground": "#13160c",
+      "primary-border": "#9cc43a",
+      "primary-tint": "rgba(140, 192, 29, 0.14)",
+      "hero-aura": "rgba(198, 239, 106, 0.18)",
+      "accent-ink": "#3f7306",
+      "secondary": "#f3f4f7",
+      "secondary-foreground": "var(--foreground)",
+      "muted": "#eeeff2",
+      "muted-foreground": "#5f636a",
+      "accent": "#e8eaec",
+      "accent-foreground": "var(--foreground)",
+      "destructive": "#be2b3b",
+      "destructive-foreground": "#ffffff",
+      "border": "#cacbcd",
+      "input": "#c1c2c4",
+      "ring": "#6f9915",
+      "selection": "rgba(140, 192, 29, 0.22)",
+      "sidebar": "#ecedf0",
+      "sidebar-foreground": "var(--foreground)",
+      "sidebar-primary": "var(--primary)",
+      "sidebar-primary-foreground": "var(--primary-foreground)",
+      "sidebar-accent": "#ffffff",
+      "sidebar-accent-foreground": "var(--foreground)",
+      "sidebar-border": "rgba(16, 19, 25, 0.07)",
+      "sidebar-ring": "var(--ring)",
+      "chart-1": "#3f7306",
+      "chart-2": "#1f6f86",
+      "chart-3": "#0d734a",
+      "chart-4": "#945600",
+      "chart-5": "#6e56c4",
+      "surface-inset": "#f1f2f5",
+      "surface-raised": "#f3f4f7",
+      "surface-line": "rgba(16, 19, 25, 0.07)",
+      "text-faint": "#686d76",
+      "scrim": "rgba(0, 0, 0, 0.45)",
+      "status-connected": "#0d734a",
+      "status-connected-tint": "rgba(19, 138, 90, 0.10)",
+      "status-relay": "#945600",
+      "status-relay-tint": "rgba(178, 106, 0, 0.10)",
+      "status-warn": "#945600",
+      "status-warn-tint": "rgba(178, 106, 0, 0.10)",
+      "status-error": "#be2b3b",
+      "status-error-tint": "rgba(212, 58, 74, 0.10)",
+      "status-info": "#375bc7",
+      "status-info-tint": "rgba(61, 99, 209, 0.10)",
+      "traffic-rx": "#1f6f86",
+      "traffic-tx": "#6e56c4",
+      "syntax": {
+        "comment": {
+          "color": "#5f636a",
+          "font_style": "italic"
+        },
+        "keyword": {
+          "color": "#644bb8",
+          "font_weight": 600
+        },
+        "string": {
+          "color": "#0f7a4f"
+        },
+        "number": {
+          "color": "#9c5c00"
+        },
+        "title": {
+          "color": "#3f7306",
+          "font_weight": 600
+        },
+        "attribute": {
+          "color": "#1f6f86"
+        },
+        "type": {
+          "color": "#3457be"
+        },
+        "operator": {
+          "color": "#4b5058"
+        }
+      }
+    },
+    "dark": {
+      "background": "#14161b",
+      "foreground": "#eeeff1",
+      "card": "#1d2027",
+      "card-foreground": "var(--foreground)",
+      "card-border": "rgba(255, 255, 255, 0.07)",
+      "mobile-background": "#0c0e12",
+      "mobile-card": "#1a1d24",
+      "glass-surface": "rgba(18, 20, 26, 0.84)",
+      "popover": "#1f2228",
+      "popover-foreground": "var(--foreground)",
+      "primary": "#c4ec6a",
+      "primary-foreground": "#13160c",
+      "primary-border": "#8db536",
+      "primary-tint": "rgba(196, 236, 106, 0.14)",
+      "hero-aura": "rgba(196, 236, 106, 0.10)",
+      "accent-ink": "#c6ef6a",
+      "secondary": "#272a30",
+      "secondary-foreground": "var(--foreground)",
+      "muted": "#25282e",
+      "muted-foreground": "#a0a4ac",
+      "accent": "#303339",
+      "accent-foreground": "var(--foreground)",
+      "destructive": "#ff7380",
+      "destructive-foreground": "#1a0709",
+      "border": "#31343a",
+      "input": "#393c42",
+      "ring": "#8db536",
+      "selection": "rgba(196, 236, 106, 0.22)",
+      "sidebar": "#101217",
+      "sidebar-foreground": "var(--foreground)",
+      "sidebar-primary": "var(--primary)",
+      "sidebar-primary-foreground": "var(--primary-foreground)",
+      "sidebar-accent": "#23262d",
+      "sidebar-accent-foreground": "var(--foreground)",
+      "sidebar-border": "rgba(255, 255, 255, 0.07)",
+      "sidebar-ring": "var(--ring)",
+      "chart-1": "#c4ec6a",
+      "chart-2": "#5cc8d7",
+      "chart-3": "#45d49a",
+      "chart-4": "#ffb547",
+      "chart-5": "#b9a2ff",
+      "surface-inset": "#181b21",
+      "surface-raised": "#262930",
+      "surface-line": "rgba(255, 255, 255, 0.08)",
+      "text-faint": "#868b94",
+      "scrim": "rgba(0, 0, 0, 0.56)",
+      "status-connected": "#45d49a",
+      "status-connected-tint": "rgba(69, 212, 154, 0.16)",
+      "status-relay": "#ffb547",
+      "status-relay-tint": "rgba(255, 181, 71, 0.16)",
+      "status-warn": "#ffb547",
+      "status-warn-tint": "rgba(255, 181, 71, 0.16)",
+      "status-error": "#ff7380",
+      "status-error-tint": "rgba(255, 97, 112, 0.16)",
+      "status-info": "#7ea8ff",
+      "status-info-tint": "rgba(126, 168, 255, 0.16)",
+      "traffic-rx": "#5cc8d7",
+      "traffic-tx": "#b9a2ff",
+      "syntax": {
+        "comment": {
+          "color": "#8a8f98",
+          "font_style": "italic"
+        },
+        "keyword": {
+          "color": "#b9a2ff",
+          "font_weight": 600
+        },
+        "string": {
+          "color": "#45d49a"
+        },
+        "number": {
+          "color": "#ffb547"
+        },
+        "title": {
+          "color": "#c6ef6a",
+          "font_weight": 600
+        },
+        "attribute": {
+          "color": "#5cc8d7"
+        },
+        "type": {
+          "color": "#7ea8ff"
+        },
+        "operator": {
+          "color": "#9a9ea5"
+        }
+      }
+    }
+  }
+}

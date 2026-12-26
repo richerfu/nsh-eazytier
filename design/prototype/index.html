@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-accent="grass">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EasyTier GUI — NSH 0.11.0 Interactive Prototype</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="density-standard">
+  <!-- Top Floating Prototype Review Studio Chrome (Outside Device Frame) -->
+  <header id="studio-toolbar" class="studio-toolbar" role="banner">
+    <div class="studio-left">
+      <div class="studio-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+            <rect x="2" y="2" width="20" height="20" rx="6" fill="currentColor" opacity="0.14"/>
+            <circle cx="12" cy="7" r="2.2" fill="currentColor"/>
+            <circle cx="7" cy="16.5" r="2.2" fill="currentColor"/>
+            <circle cx="17" cy="16.5" r="2.2" fill="currentColor"/>
+            <path d="M10.9 8.9 8.1 14.6M13.1 8.9l2.8 5.7M9.2 16.5h5.6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <div class="studio-brand-text">
+          <span class="studio-brand-name">EasyTier</span>
+          <span class="studio-brand-tag" id="studio-brand-sub">交互原型</span>
+        </div>
+      </div>
+
+      <!-- 3-Device Form-Factor Switcher -->
+      <div class="studio-seg" role="group" aria-label="Device Form Factor" id="device-switcher"></div>
+
+      <!-- Tablet / Foldable Sub-controls (shown only when Tablet is active) -->
+      <div class="studio-subbar" id="tablet-subbar" hidden></div>
+    </div>
+
+    <div class="studio-right">
+      <!-- Data Mode Selector: Populated / Idle / Empty -->
+      <div class="studio-control-wrap" id="data-mode-wrap"></div>
+
+      <!-- State Simulator Pill -->
+      <div class="studio-control-wrap" id="state-sim-wrap"></div>
+
+      <!-- Platform Behavior Simulator -->
+      <div class="studio-seg studio-seg-sm" role="group" aria-label="Platform Mode" id="platform-switcher"></div>
+
+      <!-- OS Menu Bar Tray Preview (lives in OS Menu Bar, outside app window!) -->
+      <button type="button" class="studio-btn" id="tray-preview-toggle" data-act="toggle-tray" title="Preview OS Menu Bar Tray"></button>
+
+      <!-- Accent Preset Toggle (NSH Grass-Green default vs NSH Neutral) -->
+      <button type="button" class="studio-btn" id="accent-toggle" title="Toggle NSH Grass-Green / Neutral"></button>
+
+      <!-- Theme Toggle -->
+      <button type="button" class="studio-btn" id="theme-toggle" title="Toggle Light / Dark"></button>
+
+      <!-- Language Toggle -->
+      <button type="button" class="studio-btn mono" id="lang-toggle" title="Switch Language"></button>
+    </div>
+  </header>
+
+  <!-- Centered Device Preview Stage -->
+  <main id="prototype-stage" class="prototype-stage">
+    <div id="device-shell-outer" class="device-shell-outer">
+      <div id="device-frame" class="device-frame device-desktop">
+        <!-- Rendered dynamically by app.js per form factor -->
+      </div>
+    </div>
+  </main>
+
+  <!-- Global Floating Portals (Help Popover + Anchored Hero Menu) -->
+  <div id="help-popover-portal" class="et-popover help-popover" hidden role="dialog" aria-live="polite"></div>
+  <div id="hero-menu-portal" class="et-menu" hidden role="menu" aria-label="Network Actions"></div>
+
+  <script src="data.js"></script>
+  <script src="v2-views.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
