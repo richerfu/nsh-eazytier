@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.eazytier.eazytier.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{{EASYTIER_CORE_BIN}}</string>
+        <string>--config-dir</string>
+        <string>{{CONFIG_DIR}}</string>
+        <string>--rpc-portal</string>
+        <string>{{RPC_PORTAL}}</string>
+        <string>--file-log-dir</string>
+        <string>{{LOG_DIR}}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{{LOG_DIR}}/easytier-daemon.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>{{LOG_DIR}}/easytier-daemon.err.log</string>
+</dict>
+</plist>

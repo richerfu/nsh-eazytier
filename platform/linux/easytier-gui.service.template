@@ -1,0 +1,17 @@
+[Unit]
+Description=EasyTier Mesh VPN Background Service
+Documentation=https://easytier.cn
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={{EASYTIER_CORE_BIN}} --config-dir {{CONFIG_DIR}} --rpc-portal {{RPC_PORTAL}} --file-log-dir {{LOG_DIR}}
+Restart=on-failure
+RestartSec=3
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

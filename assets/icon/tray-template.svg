@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 44 44">
+  <defs>
+    <mask id="tray-cutout">
+      <rect x="0" y="0" width="44" height="44" fill="white"/>
+      <circle cx="22" cy="9.5" r="4.2" fill="black"/>
+      <circle cx="9.5" cy="31.5" r="4.2" fill="black"/>
+      <circle cx="34.5" cy="31.5" r="4.2" fill="black"/>
+      <circle cx="22" cy="24" r="5.0" fill="black"/>
+    </mask>
+  </defs>
+  <!-- Crisp monochrome macOS & HarmonyOS 2-in-1 status bar template icon (44x44 @2x = 22pt) -->
+  <g mask="url(#tray-cutout)">
+    <polygon
+      points="22,9.5 9.5,31.5 34.5,31.5"
+      fill="none"
+      stroke="#000000"
+      stroke-width="2.8"
+      stroke-linejoin="round"
+      stroke-linecap="round"/>
+    <line x1="22" y1="24" x2="22" y2="9.5" stroke="#000000" stroke-width="2.2" stroke-linecap="round"/>
+    <line x1="22" y1="24" x2="9.5" y2="31.5" stroke="#000000" stroke-width="2.2" stroke-linecap="round"/>
+    <line x1="22" y1="24" x2="34.5" y2="31.5" stroke="#000000" stroke-width="2.2" stroke-linecap="round"/>
+  </g>
+  <circle cx="22" cy="9.5" r="3.0" fill="#000000"/>
+  <circle cx="9.5" cy="31.5" r="3.0" fill="#000000"/>
+  <circle cx="34.5" cy="31.5" r="3.0" fill="#000000"/>
+  <circle cx="22" cy="24" r="3.6" fill="#000000"/>
+</svg>

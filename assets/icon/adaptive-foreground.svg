@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="grass-stroke" gradientUnits="userSpaceOnUse" x1="288" y1="284" x2="736" y2="672">
+      <stop offset="0%" stop-color="#e3fca2"/>
+      <stop offset="46%" stop-color="#c6ef6a"/>
+      <stop offset="100%" stop-color="#88cc2b"/>
+    </linearGradient>
+    <linearGradient id="spoke-grad" gradientUnits="userSpaceOnUse" x1="288" y1="284" x2="736" y2="672">
+      <stop offset="0%" stop-color="#eafcb8"/>
+      <stop offset="100%" stop-color="#a6de3f"/>
+    </linearGradient>
+    <radialGradient id="node-grad" cx="34%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#f2ffc7"/>
+      <stop offset="52%" stop-color="#c6ef6a"/>
+      <stop offset="100%" stop-color="#84c828"/>
+    </radialGradient>
+    <radialGradient id="hub-grad" cx="34%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#f8ffdb"/>
+      <stop offset="48%" stop-color="#d4f77d"/>
+      <stop offset="100%" stop-color="#90d432"/>
+    </radialGradient>
+    <mask id="link-cutout">
+      <rect x="0" y="0" width="1024" height="1024" fill="white"/>
+      <circle cx="512" cy="284" r="64" fill="black"/>
+      <circle cx="288" cy="672" r="64" fill="black"/>
+      <circle cx="736" cy="672" r="64" fill="black"/>
+      <circle cx="512" cy="542" r="78" fill="black"/>
+    </mask>
+    <mask id="hub-cutout">
+      <rect x="0" y="0" width="1024" height="1024" fill="white"/>
+      <circle cx="512" cy="542" r="24" fill="black"/>
+    </mask>
+    <filter id="prism-shadow" x="-16%" y="-16%" width="132%" height="136%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#040607" flood-opacity="0.46"/>
+    </filter>
+  </defs>
+
+  <!-- True transparent adaptive foreground strictly within 66% safe circle (max radius 318px <= 338px) -->
+  <g filter="url(#prism-shadow)">
+    <g mask="url(#link-cutout)">
+      <polygon
+        points="512,284 288,672 736,672"
+        fill="none"
+        stroke="url(#grass-stroke)"
+        stroke-width="34"
+        stroke-linejoin="round"
+        stroke-linecap="round"/>
+      <line x1="512" y1="542" x2="512" y2="284" stroke="url(#spoke-grad)" stroke-width="26" stroke-linecap="round" stroke-opacity="0.92"/>
+      <line x1="512" y1="542" x2="288" y2="672" stroke="url(#spoke-grad)" stroke-width="26" stroke-linecap="round" stroke-opacity="0.92"/>
+      <line x1="512" y1="542" x2="736" y2="672" stroke="url(#spoke-grad)" stroke-width="26" stroke-linecap="round" stroke-opacity="0.92"/>
+    </g>
+
+    <circle cx="512" cy="284" r="46" fill="url(#node-grad)"/>
+    <circle cx="288" cy="672" r="46" fill="url(#node-grad)"/>
+    <circle cx="736" cy="672" r="46" fill="url(#node-grad)"/>
+
+    <circle cx="512" cy="542" r="58" fill="url(#hub-grad)" mask="url(#hub-cutout)"/>
+    <circle cx="512" cy="542" r="11" fill="#e8fdad"/>
+  </g>
+</svg>

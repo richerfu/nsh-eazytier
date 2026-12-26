@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=EasyTier
+GenericName=Mesh VPN Client
+Comment=Decentralized peer-to-peer mesh VPN powered by EasyTier
+Exec=easytier-gui %u
+Icon=com.eazytier.eazytier
+Terminal=false
+Categories=Network;System;Utility;
+MimeType=x-scheme-handler/easytier;
+StartupWMClass=com.eazytier.eazytier
+Keywords=vpn;mesh;easytier;wireguard;tunnel;

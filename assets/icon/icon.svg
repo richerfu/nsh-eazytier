@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- Full-bleed Obsidian Graphite base gradient (opaque; OS applies platform mask) -->
+    <linearGradient id="bg-base" x1="12%" y1="0%" x2="88%" y2="100%">
+      <stop offset="0%" stop-color="#1b211e"/>
+      <stop offset="48%" stop-color="#14171c"/>
+      <stop offset="100%" stop-color="#0d1014"/>
+    </linearGradient>
+
+    <!-- Soft NSH Grass-Green radial ambient aura centered behind the mesh prism -->
+    <radialGradient id="bg-aura" cx="50%" cy="48%" r="54%">
+      <stop offset="0%" stop-color="#c6ef6a" stop-opacity="0.20"/>
+      <stop offset="46%" stop-color="#7fb62b" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#14171c" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Primary luminous NSH Grass-Green gradient (userSpaceOnUse avoids vertical-line bbox degeneracy) -->
+    <linearGradient id="grass-stroke" gradientUnits="userSpaceOnUse" x1="288" y1="284" x2="736" y2="672">
+      <stop offset="0%" stop-color="#e3fca2"/>
+      <stop offset="46%" stop-color="#c6ef6a"/>
+      <stop offset="100%" stop-color="#88cc2b"/>
+    </linearGradient>
+
+    <!-- Crisp spoke gradient -->
+    <linearGradient id="spoke-grad" gradientUnits="userSpaceOnUse" x1="288" y1="284" x2="736" y2="672">
+      <stop offset="0%" stop-color="#eafcb8"/>
+      <stop offset="100%" stop-color="#a6de3f"/>
+    </linearGradient>
+
+    <!-- Outer peer node luminous gradient -->
+    <radialGradient id="node-grad" cx="34%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#f2ffc7"/>
+      <stop offset="52%" stop-color="#c6ef6a"/>
+      <stop offset="100%" stop-color="#84c828"/>
+    </radialGradient>
+
+    <!-- Center hub jewel gradient -->
+    <radialGradient id="hub-grad" cx="34%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#f8ffdb"/>
+      <stop offset="48%" stop-color="#d4f77d"/>
+      <stop offset="100%" stop-color="#90d432"/>
+    </radialGradient>
+
+    <!-- True negative-space mask separating links from peer nodes cleanly -->
+    <mask id="link-cutout">
+      <rect x="0" y="0" width="1024" height="1024" fill="white"/>
+      <circle cx="512" cy="284" r="64" fill="black"/>
+      <circle cx="288" cy="672" r="64" fill="black"/>
+      <circle cx="736" cy="672" r="64" fill="black"/>
+      <circle cx="512" cy="542" r="78" fill="black"/>
+    </mask>
+
+    <!-- Tactile elevation shadow -->
+    <filter id="prism-shadow" x="-16%" y="-16%" width="132%" height="136%">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#040607" flood-opacity="0.56"/>
+    </filter>
+  </defs>
+
+  <!-- 1. Opaque full-bleed square canvas (no alpha channel; OS masks automatically) -->
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#bg-base)"/>
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#bg-aura)"/>
+
+  <!-- 2. Whisper-soft precision orbital reference ring inside safe zone -->
+  <circle cx="512" cy="512" r="306" fill="none" stroke="#c6ef6a" stroke-opacity="0.09" stroke-width="5"/>
+
+  <!-- 3. Optically centered EasyTier 3-Node Mesh Prism (all points strictly within r <= 318px < 338px 66% safe circle) -->
+  <g filter="url(#prism-shadow)">
+    <!-- Subtle inner mesh plane sheen -->
+    <polygon points="512,284 288,672 736,672" fill="#c6ef6a" fill-opacity="0.06"/>
+
+    <!-- Interconnected peer edges & hub spokes with precision negative-space cutouts -->
+    <g mask="url(#link-cutout)">
+      <polygon
+        points="512,284 288,672 736,672"
+        fill="none"
+        stroke="url(#grass-stroke)"
+        stroke-width="34"
+        stroke-linejoin="round"
+        stroke-linecap="round"/>
+      <line x1="512" y1="542" x2="512" y2="284" stroke="url(#spoke-grad)" stroke-width="26" stroke-linecap="round" stroke-opacity="0.92"/>
+      <line x1="512" y1="542" x2="288" y2="672" stroke="url(#spoke-grad)" stroke-width="26" stroke-linecap="round" stroke-opacity="0.92"/>
+      <line x1="512" y1="542" x2="736" y2="672" stroke="url(#spoke-grad)" stroke-width="26" stroke-linecap="round" stroke-opacity="0.92"/>
+    </g>
+
+    <!-- 3 Outer Mesh Peer Nodes (clean solid luminous orbs, zero cartoon outlines) -->
+    <circle cx="512" cy="284" r="46" fill="url(#node-grad)"/>
+    <circle cx="288" cy="672" r="46" fill="url(#node-grad)"/>
+    <circle cx="736" cy="672" r="46" fill="url(#node-grad)"/>
+
+    <!-- Center Active Mesh Core Hub (crisp inner ring detail) -->
+    <circle cx="512" cy="542" r="58" fill="url(#hub-grad)"/>
+    <circle cx="512" cy="542" r="24" fill="#18230d" fill-opacity="0.82"/>
+    <circle cx="512" cy="542" r="10" fill="#e8fdad"/>
+  </g>
+</svg>

@@ -1,0 +1,111 @@
+{
+  "name": "EasyTier",
+  "id": "com.eazytier.eazytier",
+  "version": "0.1.0",
+  "build": 1,
+  "icon": "assets/icon/icon.png",
+  "appearance": "system",
+  "theme": "design/theme.json",
+  "rust": ".",
+  "root": "App",
+  "schemes": ["easytier"],
+  "window": {
+    "title": "EasyTier",
+    "defaultSize": { "width": 1360, "height": 840 },
+    "minSize": { "width": 760, "height": 540 },
+    "titleBar": { "style": "hidden" }
+  },
+  "application": {
+    "quitMode": "explicit"
+  },
+  "capabilities": {
+    "windows": true,
+    "application": true,
+    "statusBar": true,
+    "clipboard": true,
+    "picker": true,
+    "share": true,
+    "notifications": true,
+    "openUrl": true,
+    "host": true,
+    "process": {
+      "execute": ["easytier-core", "easytier-cli", "launchctl", "systemctl", "sc"]
+    },
+    "fs": {
+      "read": ["${dataDir}"],
+      "write": ["${dataDir}"]
+    },
+    "network": {
+      "hosts": ["*"]
+    }
+  },
+  "macos": {
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.utilities"
+    },
+    "entitlements": {
+      "com.apple.security.network.client": true,
+      "com.apple.security.network.server": true
+    }
+  },
+  "ios": {
+    "infoPlist": {
+      "ITSAppUsesNonExemptEncryption": false,
+      "NSLocalNetworkUsageDescription": "EasyTier discovers local peers and routes virtual mesh subnets.",
+      "NSCameraUsageDescription": "EasyTier uses the camera to scan network configuration QR codes."
+    },
+    "entitlements": {
+      "com.apple.developer.networking.networkextension": ["packet-tunnel-provider"]
+    }
+  },
+  "android": {
+    "minSdk": 26,
+    "targetSdk": 35,
+    "permissions": [
+      "android.permission.INTERNET",
+      "android.permission.ACCESS_NETWORK_STATE",
+      "android.permission.FOREGROUND_SERVICE",
+      "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+      "android.permission.POST_NOTIFICATIONS",
+      "android.permission.CAMERA"
+    ]
+  },
+  "harmonyos": {
+    "querySchemes": ["https", "http", "easytier"],
+    "backgroundModes": ["dataTransfer"],
+    "permissions": [
+      {
+        "name": "ohos.permission.INTERNET",
+        "reason": {
+          "base": "Connect to EasyTier mesh peers and virtual networks.",
+          "zh_CN": "用于连接 EasyTier 组网节点与虚拟网络。"
+        },
+        "usedScene": {
+          "abilities": ["EntryAbility", "EasyTierVpnExtensionAbility"],
+          "when": "inuse"
+        }
+      },
+      "ohos.permission.GET_NETWORK_INFO",
+      "ohos.permission.SET_NETWORK_INFO",
+      {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING",
+        "reason": {
+          "base": "Keep EasyTier VPN tunnel active in the background.",
+          "zh_CN": "用于在后台保持 EasyTier 虚拟网络隧道运行。"
+        },
+        "when": "always"
+      },
+      "ohos.permission.VIBRATE",
+      "ohos.permission.DLP_GET_HIDE_STATUS"
+    ],
+    "extensionAbilities": [
+      {
+        "name": "EasyTierVpnExtensionAbility",
+        "srcEntry": "./ets/vpnability/EasyTierVpnExtensionAbility.ets",
+        "srcFile": "platform/harmonyos/ets/vpnability/EasyTierVpnExtensionAbility.ets",
+        "type": "vpn",
+        "exported": false
+      }
+    ]
+  }
+}
