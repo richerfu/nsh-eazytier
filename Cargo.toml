@@ -1,0 +1,137 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/easytier-gui-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0"
+
+[workspace.dependencies]
+nsh-core = { version = "0.11.0", features = ["svg"] }
+nsh-base = { version = "0.11.0", default-features = false, features = ["editor", "plot"] }
+nsh-engine = { version = "0.11.0", default-features = false }
+nsh-testing = { version = "0.11.0", default-features = false }
+nsh-platform-macos = { version = "0.11.0", default-features = false, features = ["svg", "editor", "plot"] }
+nsh-platform-linux = { version = "0.11.0", default-features = false, features = ["svg", "editor", "plot"] }
+nsh-platform-windows = { version = "0.11.0", default-features = false, features = ["svg", "editor", "plot"] }
+
+easytier-gui-core = { path = "crates/easytier-gui-core", default-features = false }
+
+# Official EasyTier v2.7.2 core runtime API (in-process NativeInstanceManager + TomlConfigLoader)
+easytier = { git = "https://github.com/EasyTier/EasyTier", tag = "v2.7.2", default-features = false }
+easytier-core = { git = "https://github.com/EasyTier/EasyTier", tag = "v2.7.2", default-features = false }
+easytier-proto = { git = "https://github.com/EasyTier/EasyTier", tag = "v2.7.2", default-features = false }
+
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
+dirs = "6"
+env_logger = "0.11"
+flate2 = "1.1"
+ipnet = { version = "2.12", features = ["serde"] }
+log = "0.4"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rand = "0.8.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "net",
+    "io-util",
+    "process",
+    "macros",
+    "fs",
+] }
+toml = "0.8"
+toml_edit = "0.22"
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+
+[package]
+name = "easytier-gui"
+description = "Cross-platform EasyTier GUI built with Native Shell (NSH 0.11.0) for Windows, macOS, Linux, Android, iOS, and HarmonyOS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["desktop-runner", "highlight", "embedded-easytier"]
+# Enables the standalone `easytier-gui` native desktop binary (`src/main.rs`).
+# Disable (`--no-default-features --lib`) when cross-checking the pure-Rust library crate
+# across all 6 target triples without target C/C++ toolchains or GTK4 pkg-config sysroots.
+desktop-runner = [
+    "dep:nsh-platform-macos",
+    "dep:nsh-platform-windows",
+    "dep:nsh-platform-linux",
+]
+# Enables TOML syntax highlighting via `syntect` / `onig_sys` (C library).
+# Enabled by default (and by `nsh package` runners); omit via `--no-default-features`
+# for zero-C cross-compilation checks on any host.
+highlight = [
+    "nsh-base/highlight",
+    "nsh-platform-macos?/highlight",
+    "nsh-platform-linux?/highlight",
+    "nsh-platform-windows?/highlight",
+]
+# Links the real upstream EasyTier v2.7.2 Rust runtime in-process (`EmbeddedEasyTierDriver`,
+# `TomlConfigLoader`, `NativeInstanceManager`, QUIC/WebSocket/WireGuard/KCP/Zstd/DERP/TUN/smoltcp).
+# Enabled by default (and by `nsh package` on macOS, iOS, Android, HarmonyOS, Windows, Linux);
+# disable via `--no-default-features --lib` when cross-checking targets without a target C compiler.
+embedded-easytier = [
+    "easytier-gui-core/embedded-easytier",
+    "easytier-gui-core/full-transports",
+]
+
+[lib]
+name = "easytier_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "easytier-gui"
+path = "src/main.rs"
+required-features = ["desktop-runner"]
+
+[dependencies]
+nsh-core.workspace = true
+nsh-base.workspace = true
+easytier-gui-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+env_logger.workspace = true
+log.workspace = true
+qrcode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+# Desktop standalone runners (Mobile + HarmonyOS link their platform crate inside `nsh run/package` host)
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { workspace = true, optional = true }
+
+# Excludes HarmonyOS (target_os = "linux", target_env = "ohos"); Android uses target_os = "android".
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+nsh-platform-linux = { workspace = true, optional = true }
+
+[dev-dependencies]
+nsh-engine.workspace = true
+nsh-testing.workspace = true
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2

@@ -1,0 +1,44 @@
+# Rust & NSH build outputs
+/target/
+/.nsh/
+/.hvigor/
+/dist/
+/build/
+
+# OS & editor artifacts
+**/.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.bak
+*.part
+*.log
+.idea/
+.vscode/
+.deveco/
+local.properties
+
+# Packaged mobile / desktop binaries & bundles
+*.apk
+*.aab
+*.hap
+*.hsp
+*.app/
+*.ipa
+*.dmg
+*.pkg
+*.msi
+*.msix
+*.AppImage
+*.deb
+*.rpm
+
+# Signing keys, certificates & provisioning profiles
+*.jks
+*.keystore
+*.p12
+*.p7b
+*.cer
+*.pem
+*.mobileprovision
+*.provisionprofile
