@@ -1,0 +1,86 @@
+[package]
+name = "easytier-gui-core"
+description = "Pure-Rust EasyTier v2.7.2 domain model, lossless TOML/URI/CLI/DERP/WireGuard codecs, diagnostic probes, persistence, and 6-platform EngineDriver abstraction."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[example]]
+name = "mesh_hub"
+path = "examples/mesh_hub.rs"
+required-features = ["embedded-easytier"]
+
+[features]
+default = ["embedded-easytier", "full-transports"]
+# Links real upstream EasyTier v2.7.2 APIs in-process (`TomlConfigLoader`, `NativeInstanceManager`,
+# `CoreInstance`, `GlobalCtxEvent`, `WebClient`). Disable via `--no-default-features` only when
+# cross-checking targets without a target C toolchain (Windows MSVC / Linux GCC from macOS).
+embedded-easytier = [
+    "dep:easytier",
+    "dep:easytier-core",
+    "dep:easytier-proto",
+]
+# Enables full cross-platform EasyTier v2.7.2 transport & crypto suite (QUIC, WebSocket/TLS,
+# WireGuard, Zstd, DERP endpoint discovery, Ring crypto) with zero bindgen/libclang sysroot
+# issues across macOS, iOS, iOS Simulator, Android, HarmonyOS, Windows, and Linux.
+full-transports = [
+    "embedded-easytier",
+    "easytier/quic",
+    "easytier/websocket",
+    "easytier/wireguard",
+    "easytier/zstd",
+    "easytier/endpoint-discovery",
+    "easytier/ring-crypto",
+]
+# Optional C KCP transport (`kcp-sys` invokes `bindgen`, requiring target C stdlib headers in
+# `BINDGEN_EXTRA_CLANG_ARGS` when cross-compiling for mobile/HarmonyOS).
+kcp-proxy = ["embedded-easytier", "easytier/kcp"]
+
+[dependencies]
+easytier = { workspace = true, optional = true, features = [
+    "aes-gcm",
+    "dhcp-ipv4",
+    "dhcp-ipv6",
+    "icmp-proxy",
+    "logging",
+    "management",
+    "proxy-cidr-monitor",
+    "smoltcp",
+    "socks5",
+    "tcp-hole-punch",
+    "tun",
+    "vpn-portal",
+    "web-client",
+    "wrapped-transport",
+] }
+easytier-core = { workspace = true, optional = true, features = [
+    "aes-gcm",
+    "management",
+    "proxy-packet",
+    "proxy-smoltcp-stack",
+    "web-client",
+] }
+easytier-proto = { workspace = true, optional = true, features = [
+    "api",
+    "core",
+    "json-rpc",
+    "utils",
+] }
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+flate2.workspace = true
+ipnet.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+url.workspace = true
+uuid.workspace = true
+x25519-dalek.workspace = true
