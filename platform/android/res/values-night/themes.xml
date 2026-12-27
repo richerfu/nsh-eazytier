@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ SplashScreen OLED Dark theme aligned with theme::mobile_background (#0C0E12)
+     and transparent continuous-squircle emblem (@drawable/splash_icon <- assets/icon/splash-icon.png) -->
+<resources>
+    <color name="easytier_splash_bg">#0C0E12</color>
+
+    <style name="Theme.EasyTier" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/easytier_splash_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
+    <style name="Theme.EasyTier.Starting" parent="Theme.EasyTier">
+        <item name="android:windowSplashScreenBackground">@color/easytier_splash_bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>
+    </style>
+</resources>

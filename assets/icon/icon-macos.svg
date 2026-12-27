@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Exact macOS Big Sur / Sequoia continuous superellipse squircle inside 100..924 (824x824 body on 1024x1024 transparent canvas) -->
+    <clipPath id="squircle-clip">
+      <path d="M 512 100 C 758 100 819 100 871.5 152.5 C 924 205 924 266 924 512 C 924 758 924 819 871.5 871.5 C 819 924 758 924 512 924 C 266 924 205 924 152.5 871.5 C 100 819 100 758 100 512 C 100 266 100 205 152.5 152.5 C 205 100 266 100 512 100 Z"/>
+    </clipPath>
+
+    <!-- Sculpted deep obsidian-olive base aligned with NSH Grass-Green theme.json -->
+    <linearGradient id="bg-grad" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1f2816"/>
+      <stop offset="48%" stop-color="#151b11"/>
+      <stop offset="100%" stop-color="#0d110b"/>
+    </linearGradient>
+
+    <!-- Soft NSH Grass-Green radial ambient aura behind the 3-node mesh prism -->
+    <radialGradient id="bg-aura" cx="512" cy="500" r="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c6ef6a" stop-opacity="0.24"/>
+      <stop offset="50%" stop-color="#84c828" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#141910" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Upper luminous canopy sheen for tactile Apple HIG depth -->
+    <radialGradient id="top-glow" cx="512" cy="180" r="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e9fdaa" stop-opacity="0.16"/>
+      <stop offset="56%" stop-color="#c6ef6a" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#090c08" stop-opacity="0.18"/>
+    </radialGradient>
+
+    <!-- Specular inner rim along continuous squircle contour -->
+    <linearGradient id="rim-grad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="28%" stop-color="#d8f986" stop-opacity="0.12"/>
+      <stop offset="76%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.26"/>
+    </linearGradient>
+
+    <!-- Luminous NSH Grass-Green mesh link & spoke gradients -->
+    <linearGradient id="grass-stroke" gradientUnits="userSpaceOnUse" x1="316" y1="304" x2="708" y2="644">
+      <stop offset="0%" stop-color="#e6fda8"/>
+      <stop offset="46%" stop-color="#c6ef6a"/>
+      <stop offset="100%" stop-color="#8ad02d"/>
+    </linearGradient>
+
+    <linearGradient id="spoke-grad" gradientUnits="userSpaceOnUse" x1="316" y1="304" x2="708" y2="644">
+      <stop offset="0%" stop-color="#eefdc0"/>
+      <stop offset="100%" stop-color="#a4df3d"/>
+    </linearGradient>
+
+    <!-- Peer node & center hub luminous orb gradients -->
+    <radialGradient id="node-grad" cx="34%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#f5ffcf"/>
+      <stop offset="52%" stop-color="#c6ef6a"/>
+      <stop offset="100%" stop-color="#84c828"/>
+    </radialGradient>
+
+    <radialGradient id="hub-grad" cx="34%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#f9ffe0"/>
+      <stop offset="48%" stop-color="#d4f77d"/>
+      <stop offset="100%" stop-color="#90d432"/>
+    </radialGradient>
+
+    <!-- Precision negative-space link cutouts around nodes -->
+    <mask id="link-cutout">
+      <rect x="0" y="0" width="1024" height="1024" fill="white"/>
+      <circle cx="512" cy="304" r="56" fill="black"/>
+      <circle cx="316" cy="644" r="56" fill="black"/>
+      <circle cx="708" cy="644" r="56" fill="black"/>
+      <circle cx="512" cy="530" r="68" fill="black"/>
+    </mask>
+
+    <!-- Soft Dock drop shadow strictly bounded inside the 100px transparent margin -->
+    <filter id="dock-shadow" x="36" y="52" width="952" height="956" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#050804" flood-opacity="0.32"/>
+    </filter>
+
+    <!-- Crisp elevation shadow beneath the Grass-Green mesh emblem -->
+    <filter id="prism-shadow" x="220" y="210" width="584" height="540" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#050804" flood-opacity="0.48"/>
+    </filter>
+  </defs>
+
+  <!-- Floating continuous squircle container with ambient dock shadow -->
+  <g filter="url(#dock-shadow)">
+    <g clip-path="url(#squircle-clip)">
+      <rect x="100" y="100" width="824" height="824" fill="url(#bg-grad)"/>
+      <rect x="100" y="100" width="824" height="824" fill="url(#bg-aura)"/>
+      <rect x="100" y="100" width="824" height="824" fill="url(#top-glow)"/>
+
+      <!-- Whisper-soft orbital mesh radar rings & specular light arcs -->
+      <circle cx="512" cy="512" r="278" stroke="#c6ef6a" stroke-opacity="0.11" stroke-width="3.5"/>
+      <circle cx="512" cy="512" r="212" stroke="#c6ef6a" stroke-opacity="0.07" stroke-width="2.5"/>
+      <path d="M 336 336 A 248 248 0 0 1 512 264" stroke="#e4fca1" stroke-opacity="0.20" stroke-width="5" stroke-linecap="round"/>
+      <path d="M 688 688 A 248 248 0 0 1 512 760" stroke="#c6ef6a" stroke-opacity="0.12" stroke-width="4.5" stroke-linecap="round"/>
+
+      <!-- Optically centered EasyTier 3-Node Mesh Prism -->
+      <g filter="url(#prism-shadow)">
+        <polygon points="512,304 316,644 708,644" fill="#c6ef6a" fill-opacity="0.06"/>
+
+        <g mask="url(#link-cutout)">
+          <polygon
+            points="512,304 316,644 708,644"
+            fill="none"
+            stroke="url(#grass-stroke)"
+            stroke-width="30"
+            stroke-linejoin="round"
+            stroke-linecap="round"/>
+          <line x1="512" y1="530" x2="512" y2="304" stroke="url(#spoke-grad)" stroke-width="23" stroke-linecap="round" stroke-opacity="0.94"/>
+          <line x1="512" y1="530" x2="316" y2="644" stroke="url(#spoke-grad)" stroke-width="23" stroke-linecap="round" stroke-opacity="0.94"/>
+          <line x1="512" y1="530" x2="708" y2="644" stroke="url(#spoke-grad)" stroke-width="23" stroke-linecap="round" stroke-opacity="0.94"/>
+        </g>
+
+        <!-- 3 Outer Peer Nodes -->
+        <circle cx="512" cy="304" r="40" fill="url(#node-grad)"/>
+        <circle cx="316" cy="644" r="40" fill="url(#node-grad)"/>
+        <circle cx="708" cy="644" r="40" fill="url(#node-grad)"/>
+
+        <!-- Center Core Hub Jewel -->
+        <circle cx="512" cy="530" r="51" fill="url(#hub-grad)"/>
+        <circle cx="512" cy="530" r="21" fill="#17220d" fill-opacity="0.86"/>
+        <circle cx="512" cy="530" r="9" fill="#ecfeb8"/>
+      </g>
+    </g>
+
+    <!-- Crisp 1px-equivalent specular rim inside the continuous squircle -->
+    <path
+      d="M 512 103 C 756 103 816.5 103 868.5 155 C 921 207.5 921 268 921 512 C 921 756 921 816.5 868.5 868.5 C 816.5 921 756 921 512 921 C 268 921 207.5 921 155 868.5 C 103 816.5 103 756 103 512 C 103 268 103 207.5 155 155 C 207.5 103 268 103 512 103 Z"
+      stroke="url(#rim-grad)"
+      stroke-width="5.5"
+    />
+  </g>
+</svg>

@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <!-- Centered 248x248 continuous superellipse squircle (132..380 inside 512x512 transparent canvas).
+         Fits comfortably inside Android 12+ 192dp/288dp (66.7% = 341px) safe circle AND renders at
+         refined native proportions on HarmonyOS startWindowIcon & iOS LaunchScreen (#F2F2F7 / #0C0E12). -->
+    <clipPath id="splash-squircle-clip">
+      <path d="M 256 132 C 330 132 348.4 132 364.2 147.8 C 380 163.6 380 182 380 256 C 380 330 380 348.4 364.2 364.2 C 348.4 380 330 380 256 380 C 182 380 163.6 380 147.8 364.2 C 132 348.4 132 330 132 256 C 132 182 132 163.6 147.8 147.8 C 163.6 132 182 132 256 132 Z"/>
+    </clipPath>
+
+    <!-- Soft outer ambient Grass-Green halo (visible subtly on #0C0E12 Dark, whisper-soft on #F2F2F7 Light) -->
+    <radialGradient id="outer-halo" cx="256" cy="256" r="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c6ef6a" stop-opacity="0.16"/>
+      <stop offset="68%" stop-color="#9fe036" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#c6ef6a" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Sculpted deep obsidian-olive badge surface -->
+    <linearGradient id="badge-bg" x1="148" y1="132" x2="364" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#202a16"/>
+      <stop offset="50%" stop-color="#151b11"/>
+      <stop offset="100%" stop-color="#0e120c"/>
+    </linearGradient>
+
+    <radialGradient id="badge-aura" cx="256" cy="252" r="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c6ef6a" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#84c828" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#151b11" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="badge-rim" x1="256" y1="132" x2="256" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e8fda8" stop-opacity="0.34"/>
+      <stop offset="35%" stop-color="#c6ef6a" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.08"/>
+    </linearGradient>
+
+    <!-- Luminous NSH Grass-Green 3-Node Mesh Prism gradients -->
+    <linearGradient id="mesh-edge" gradientUnits="userSpaceOnUse" x1="194" y1="190" x2="318" y2="298">
+      <stop offset="0%" stop-color="#e8fdad"/>
+      <stop offset="48%" stop-color="#c6ef6a"/>
+      <stop offset="100%" stop-color="#8ad02d"/>
+    </linearGradient>
+
+    <linearGradient id="mesh-spoke" gradientUnits="userSpaceOnUse" x1="194" y1="190" x2="318" y2="298">
+      <stop offset="0%" stop-color="#f0fdc6"/>
+      <stop offset="100%" stop-color="#a5df3e"/>
+    </linearGradient>
+
+    <radialGradient id="peer-orb" cx="34%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#f6ffd4"/>
+      <stop offset="52%" stop-color="#c6ef6a"/>
+      <stop offset="100%" stop-color="#84c828"/>
+    </radialGradient>
+
+    <radialGradient id="core-orb" cx="34%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#faffe3"/>
+      <stop offset="48%" stop-color="#d5f880"/>
+      <stop offset="100%" stop-color="#90d432"/>
+    </radialGradient>
+
+    <mask id="splash-link-cutout">
+      <rect x="0" y="0" width="512" height="512" fill="white"/>
+      <circle cx="256" cy="190" r="18.5" fill="black"/>
+      <circle cx="194" cy="298" r="18.5" fill="black"/>
+      <circle cx="318" cy="298" r="18.5" fill="black"/>
+      <circle cx="256" cy="262" r="22.5" fill="black"/>
+    </mask>
+
+    <!-- Gentle floating shadow strictly bounded inside r <= 168px (zero edge clipping) -->
+    <filter id="badge-shadow" x="96" y="104" width="320" height="324" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#060906" flood-opacity="0.22"/>
+    </filter>
+  </defs>
+
+  <!-- Subtle radial halo -->
+  <circle cx="256" cy="256" r="168" fill="url(#outer-halo)"/>
+
+  <!-- Floating continuous superellipse squircle badge -->
+  <g filter="url(#badge-shadow)">
+    <g clip-path="url(#splash-squircle-clip)">
+      <rect x="132" y="132" width="248" height="248" fill="url(#badge-bg)"/>
+      <rect x="132" y="132" width="248" height="248" fill="url(#badge-aura)"/>
+
+      <!-- Subtle inner orbital ring -->
+      <circle cx="256" cy="256" r="86" stroke="#c6ef6a" stroke-opacity="0.12" stroke-width="1.5"/>
+
+      <!-- 3-Node Mesh Prism -->
+      <polygon points="256,190 194,298 318,298" fill="#c6ef6a" fill-opacity="0.06"/>
+      <g mask="url(#splash-link-cutout)">
+        <polygon
+          points="256,190 194,298 318,298"
+          fill="none"
+          stroke="url(#mesh-edge)"
+          stroke-width="9.5"
+          stroke-linejoin="round"
+          stroke-linecap="round"/>
+        <line x1="256" y1="262" x2="256" y2="190" stroke="url(#mesh-spoke)" stroke-width="7.5" stroke-linecap="round" stroke-opacity="0.94"/>
+        <line x1="256" y1="262" x2="194" y2="298" stroke="url(#mesh-spoke)" stroke-width="7.5" stroke-linecap="round" stroke-opacity="0.94"/>
+        <line x1="256" y1="262" x2="318" y2="298" stroke="url(#mesh-spoke)" stroke-width="7.5" stroke-linecap="round" stroke-opacity="0.94"/>
+      </g>
+
+      <circle cx="256" cy="190" r="13.2" fill="url(#peer-orb)"/>
+      <circle cx="194" cy="298" r="13.2" fill="url(#peer-orb)"/>
+      <circle cx="318" cy="298" r="13.2" fill="url(#peer-orb)"/>
+
+      <circle cx="256" cy="262" r="16.8" fill="url(#core-orb)"/>
+      <circle cx="256" cy="262" r="6.8" fill="#17220d" fill-opacity="0.86"/>
+      <circle cx="256" cy="262" r="3.0" fill="#ecfeb8"/>
+    </g>
+
+    <!-- Specular continuous squircle rim (visible cleanly on both Light #F2F2F7 & Dark #0C0E12) -->
+    <path
+      d="M 256 133 C 329.4 133 347.7 133 363.4 148.6 C 379 164.3 379 182.6 379 256 C 379 329.4 379 347.7 363.4 363.4 C 347.7 379 329.4 379 256 379 C 182.6 379 164.3 379 148.6 363.4 C 133 347.7 133 329.4 133 256 C 133 182.6 133 164.3 148.6 148.6 C 164.3 133 182.6 133 256 133 Z"
+      stroke="url(#badge-rim)"
+      stroke-width="2"
+    />
+  </g>
+</svg>

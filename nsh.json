@@ -86,7 +86,6 @@
         }
       },
       "ohos.permission.GET_NETWORK_INFO",
-      "ohos.permission.SET_NETWORK_INFO",
       {
         "name": "ohos.permission.KEEP_BACKGROUND_RUNNING",
         "reason": {
@@ -95,8 +94,7 @@
         },
         "when": "always"
       },
-      "ohos.permission.VIBRATE",
-      "ohos.permission.DLP_GET_HIDE_STATUS"
+      "ohos.permission.VIBRATE"
     ],
     "extensionAbilities": [
       {

@@ -8,7 +8,7 @@ Cross-platform **EasyTier `v2.7.2`** GUI written in pure Rust on top of **[Nativ
 
 ## Highlights
 
-- **Real Embedded EasyTier `v2.7.2` Runtime**: Links upstream `EasyTier/EasyTier` (`v2.7.2`) in-process via `EmbeddedEasyTierDriver` (`TomlConfigLoader`, `NativeInstanceManager`, QUIC / WebSocket / WireGuard / Zstd / DERP / AES-GCM / DHCP / Magic DNS / SOCKS5 / Port Forwarding / VPN Portal / ACL / `smoltcp` & kernel TUN + mobile `tunFd` injection via NSH host events and C-ABI FFI), alongside `ProcessCliDriver` for `Service` / `Remote` RPC modes.
+- **Real Embedded EasyTier `v2.7.2` Runtime**: Links upstream `EasyTier/EasyTier` (`v2.7.2`) in-process via `EmbeddedEasyTierDriver` (`TomlConfigLoader`, `NativeInstanceManager`, QUIC / WebSocket / WireGuard / Zstd / DERP / AES-GCM / DHCP / Magic DNS / SOCKS5 / Port Forwarding / VPN Portal / ACL / `smoltcp` & kernel TUN + mobile `tunFd` injection via NSH host events and 7 exported C-ABI FFI symbols), alongside `ProcessCliDriver` for `Service` / `Remote` RPC modes.
 - **Full EasyTier `v2.7.2` Schema Parity**: Lossless TOML round-trip editing (`toml_edit` preserving comments and unknown keys), all `NetworkConfig` & `NetworkFlags` fields, ACL chains & `[acl.group]` CRUD, `[dns.zones]`, port forwards, subnet proxy, WireGuard portal clients, QR / `easytier://v1/...` URI / CLI / DERP sharing, and built-in async TCP / HTTP / TLS / DNS / STUN diagnostics.
 - **3 Adaptive Device Shells**:
   - **Desktop** (macOS AppKit, Windows Win32/Direct2D, Linux GTK 4, HarmonyOS 2-in-1): Full-height frosted sidebar, hidden titlebar, Command Palette (`⌘K` / `Ctrl+K`), native system tray & close-to-tray, dedicated Preferences child window (`⌘,`).
@@ -20,12 +20,12 @@ Cross-platform **EasyTier `v2.7.2`** GUI written in pure Rust on top of **[Nativ
 
 | Platform | Native UI Backend | Native Host / Tunnel Integration |
 |---|---|---|
-| **macOS** | AppKit, Core Animation, CoreText (`nsh-platform-macos`) | [`platform/macos/`](platform/macos/) — entitlements & `launchd` daemon plist template |
-| **Windows** | Win32, Direct2D, DirectWrite (`nsh-platform-windows`) | [`platform/windows/`](platform/windows/) — Windows Service install/uninstall script |
+| **macOS** | AppKit, Core Animation, CoreText (`nsh-platform-macos`) | [`platform/macos/`](platform/macos/) — Apple HIG continuous-squircle `.icns` builder, entitlements & `launchd` daemon plist |
+| **Windows** | Win32, Direct2D, DirectWrite (`nsh-platform-windows`) | [`platform/windows/`](platform/windows/) — Windows Service install/uninstall script & multi-size `.ico` |
 | **Linux** | GTK 4.14+, Pango (`nsh-platform-linux`) | [`platform/linux/`](platform/linux/) — `systemd` unit & XDG `.desktop` (`easytier://` handler) |
-| **Android** | Android Views (`nsh-platform-android`) | [`platform/android/`](platform/android/) — `EasyTierVpnService.kt`, `EasyTierQuickTileService`, manifest snippet |
-| **iOS / iPadOS** | UIKit, CoreText (`nsh-platform-ios`) | [`platform/ios/`](platform/ios/) — `EasyTierPacketTunnelProvider.swift` (50 MB memory guard), entitlements |
-| **HarmonyOS** | ArkUI (`nsh-platform-harmonyos 0.11.0`) | [`platform/harmonyos/`](platform/harmonyos/) — strict ArkTS `EasyTierVpnExtensionAbility.ets` & `EasyTierHostProvider.ets` (`tunFd` handoff) |
+| **Android** | Android Views (`nsh-platform-android`) | [`platform/android/`](platform/android/) — `EasyTierVpnService.kt` (pre-TUN DHCP IP, explicit subnet route, API 34+ `specialUse` FGS, sandbox `EASYTIER_DATA_DIR`), Quick Tile, SplashScreen themes & manifest snippet |
+| **iOS / iPadOS** | UIKit, CoreText (`nsh-platform-ios`) | [`platform/ios/`](platform/ios/) — `EasyTierPacketTunnelProvider.swift` (C-ABI FFI, DHCP lease poll, `utun` attach, `.NEVPNStatusDidChange` lifecycle, `1s` telemetry, 50 MB memory guard), adaptive `LaunchScreen.storyboard` & entitlements |
+| **HarmonyOS** | ArkUI (`nsh-platform-harmonyos 0.11.0`) | [`platform/harmonyos/`](platform/harmonyos/) — strict ArkTS `:vpn` `EasyTierVpnExtensionAbility.ets`, `VpnContinuousTask.ets`, `EasyTierHostProvider.ets`, pure-C11 `libeasytier_vpn_napi.so` FFI shim & staging script |
 
 ## Workspace Layout
 
@@ -33,7 +33,7 @@ Cross-platform **EasyTier `v2.7.2`** GUI written in pure Rust on top of **[Nativ
 .
 ├── Cargo.toml                 # Workspace manifest (default: desktop-runner, highlight, embedded-easytier)
 ├── nsh.json                   # NSH 0.11.0 app manifest (id: com.eazytier.eazytier, icon, capabilities, 6-OS config)
-├── assets/icon/               # 1024×1024 master SVG/PNG, adaptive foreground/background, tray template, .ico
+├── assets/icon/               # Master SVG/PNG, macOS squircle, transparent splash emblem, tray template, .ico
 ├── crates/easytier-gui-core/  # Core domain model, lossless TOML/URI/WG codecs, probes, EmbeddedEasyTierDriver, C-ABI FFI, mesh_hub example
 ├── src/
 │   ├── lib.rs                 # NSH native_module entry (`App`, deep links, open files, shared text, desktop tray)
@@ -43,7 +43,7 @@ Cross-platform **EasyTier `v2.7.2`** GUI written in pure Rust on top of **[Nativ
 │   ├── shell/                 # Adaptive Device, Desktop, Pad/Foldable, and Phone shells
 │   ├── state/                 # Reactive AppStore, i18n (zh-CN / en-US), telemetry & stale guards
 │   └── ui/                    # Grass-Green theme tokens, charts, controls, icons, overlays, QR
-├── platform/                  # Per-platform native VPN extensions, host bridges, service units & READMEs
+├── platform/                  # Per-platform native VPN extensions, C11 N-API shim, host bridges, service units & READMEs
 ├── design/                    # 3-device design specifications, theme.json tokens & interactive HTML prototype
 ├── docs/platform-build-guide.md # Detailed 6-platform cross-compilation & packaging guide
 └── tests/app_flows.rs         # Headless 3-viewport NSH E2E UI & layout-bounds test suite

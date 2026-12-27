@@ -1,4 +1,4 @@
-<!-- Merge into AndroidManifest.xml when packaging Android with native EasyTier VPN support -->
+<!-- Merge into AndroidManifest.xml when packaging Android with native EasyTier VPN & polished SplashScreen -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.eazytier.eazytier">
 
@@ -10,9 +10,13 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
-    <application>
-        <!-- Deep-link handler for easytier://v1/... share URIs -->
-        <activity android:name=".MainActivity" android:exported="true">
+    <application
+        android:theme="@style/Theme.EasyTier.Starting">
+        <!-- Deep-link handler for easytier://v1/... share URIs + seamless SplashScreen -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.EasyTier.Starting">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
