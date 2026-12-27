@@ -4,54 +4,52 @@
  * Bridges every Rust `host_post` / `on_host_event` contract defined in
  * `src/platform/harmonyos.rs` and `src/state/store.rs` to HarmonyOS Stage-Model kits:
  * - `easytier.vpnStart`      -> `vpnExtension.startVpnExtensionAbility` (`EasyTierVpnExtensionAbility`)
- * - `easytier.vpnStop`       -> `vpnExtension.stopVpnExtensionAbility` + Live View teardown
- * - `easytier.vpnClearFence` -> Residual extension teardown + orphan recovery cleanup
- * - `easytier.liveView`      -> `NotificationKit` `SlotType.LIVE_VIEW` capsule + `dataTransfer` continuous task
+ * - `easytier.vpnStop`       -> `vpnExtension.stopVpnExtensionAbility` + `VpnContinuousTask.stop()`
+ * - `easytier.vpnReconnect`  -> re-dispatches updated config to `:vpn`
+ * - `easytier.vpnClearFence` -> Residual extension teardown (no-op when a VPN session is active/starting)
+ * - `easytier.liveView`      -> updates live network title/rates for `VpnContinuousTask` (and starts/stops
+ *                               `dataTransfer` continuous task cleanly for `no_tun` userspace mode too)
  * - `easytier.qrScan`        -> `@kit.ScanKit` (`scanBarcode.startScanForResult`) -> emits `easytier.qrScanResult`
  * - `easytier.knockShare`    -> `@kit.ShareKit` (`systemShare` / `harmonyShare` knockShare)
  * - `easytier.antiPeep`      <- `dlpAntiPeep` onlooker sensor observer (pushes `{ active: boolean }`)
- * - `easytier.vpnReady`      <- Bundle-scoped `EASYTIER_VPN_STATE_EVENT` ONLY after `VpnConnection.create()`
- *                               returns a real `tunFd > 0` (or confirmed `noTun` userspace mode), forwarding
- *                               `{ instanceId, attemptId, generation, tunFd, engineMode }` to Rust
- *                               `EmbeddedEasyTierDriver::attach_tun_fd()`!
- * - `easytier.vpnError`      <- Explicit denial (`VpnObserver` API 26+), extension failure, or consent timeout
+ * - `easytier.vpnConnecting` <- `:vpn` entered DHCP/TUN setup (`Authorizing -> Connecting`)
+ * - `easytier.vpnReady`      <- `:vpn` confirmed `tunFd > 0` + `protectProcessNet()` + native attach -> starts
+ *                               `Paws`-aligned `VpnContinuousTask` (`startBackgroundRunning(['dataTransfer'])` +
+ *                               `NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW` `typeCode: 8` + `downloadTemplate` + `30s` refresh)
+ * - `easytier.vpnTelemetry`  <- 1Hz `RunningInstanceInfo` JSON telemetry from `:vpn` (also feeds real cumulative
+ *                               byte counters & speeds into `VpnContinuousTask`)
+ * - `easytier.vpnStopped`    <- Explicit `:vpn` extension teardown -> stops `VpnContinuousTask`
+ * - `easytier.vpnError`      <- Explicit denial (`VpnObserver` API 26+), extension failure, or timeout -> stops `VpnContinuousTask`
  * - `easytier.importConfig`  <- Incoming `easytier://v1/...?autoconnect=1` or shared TOML payload
- *
- * Usage inside an embedded HarmonyOS host `Index.ets` (`@nsh/harmonyos` `0.11.0`):
- * ```ts
- * import { attachEasyTierHostBridge } from '../providers/EasyTierHostProvider';
- * // Inside aboutToAppear():
- * this.detachEasyTier = attachEasyTierHostBridge(this.surface, hostContext);
- * // Inside aboutToDisappear():
- * this.detachEasyTier?.();
- * ```
  */
 
-import { bundleManager, common, Want, wantAgent } from '@kit.AbilityKit';
+import { AbilityLifecycleCallback, bundleManager, common, UIAbility, Want } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError, commonEventManager, deviceInfo } from '@kit.BasicServicesKit';
 import { vpnExtension } from '@kit.NetworkKit';
-import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { harmonyShare, systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
+import { window } from '@kit.ArkUI';
 import { NshHostReply, NshSurface } from '@nsh/harmonyos';
+import { EasyTierTrafficSnapshot, vpnContinuousTask } from '../vpnability/VpnContinuousTask';
 
 const LOG_DOMAIN: number = 0x9527;
 const LOG_TAG: string = 'EasyTierHostBridge';
 const VPN_ABILITY_NAME: string = 'EasyTierVpnExtensionAbility';
 const VPN_STATE_COMMON_EVENT: string = 'com.eazytier.eazytier.event.VPN_STATE';
-const LIVE_VIEW_NOTIFICATION_ID: number = 27201;
 
 interface VpnStartPayload {
   instanceId: string;
   attemptId: string;
   generation: number;
   timeoutSecs?: number;
+  networkName?: string;
   splitMode?: 'off' | 'blacklist' | 'whitelist';
   splitApps?: string[];
   tomlConfig?: string;
+  dhcp?: boolean;
   virtualIpv4?: string;
   ipv4Prefix?: number;
   virtualIpv6?: string;
@@ -91,7 +89,7 @@ interface InstalledAppInfo {
 }
 
 interface ExtensionVpnStatePayload {
-  kind: 'ready' | 'error' | 'stopped';
+  kind: 'connecting' | 'ready' | 'telemetry' | 'error' | 'stopped';
   instanceId: string;
   attemptId: string;
   generation: number;
@@ -100,6 +98,18 @@ interface ExtensionVpnStatePayload {
   mtu?: number;
   virtualIpv4?: string;
   message?: string;
+  telemetryJson?: string;
+}
+
+interface TelemetryPeerBytes {
+  rx_bytes?: number;
+  tx_bytes?: number;
+}
+
+interface TelemetryTrafficProbe {
+  rx_bps?: number;
+  tx_bps?: number;
+  peers?: TelemetryPeerBytes[];
 }
 
 interface PendingVpnStartAttempt {
@@ -113,6 +123,7 @@ interface TunRequestPayload {
   instanceId: string;
   attemptId: string;
   generation: number;
+  dhcp: boolean;
   virtualIpv4: string;
   ipv4Prefix: number;
   virtualIpv6?: string;
@@ -151,12 +162,35 @@ interface HostImportConfigEvent {
   autoconnect: boolean;
 }
 
+interface HostVpnConnectingEvent {
+  instanceId: string;
+  attemptId: string;
+  generation: number;
+}
+
 interface HostVpnReadyEvent {
   instanceId: string;
   attemptId: string;
   generation: number;
   tunFd: number;
   engineMode: string;
+  virtualIpv4?: string;
+  telemetryJson?: string;
+}
+
+interface HostVpnTelemetryEvent {
+  instanceId: string;
+  attemptId: string;
+  generation: number;
+  engineMode: string;
+  telemetryJson: string;
+}
+
+interface HostVpnStoppedEvent {
+  instanceId: string;
+  attemptId: string;
+  generation: number;
+  message: string;
 }
 
 interface HostVpnErrorEvent {
@@ -164,6 +198,33 @@ interface HostVpnErrorEvent {
   attemptId: string;
   generation: number;
   message: string;
+}
+
+class HostAbilityLifecycleCallback extends AbilityLifecycleCallback {
+  private readonly onForegroundCb: () => void;
+  private readonly onBackgroundCb: () => void;
+
+  constructor(onForegroundCb: () => void, onBackgroundCb: () => void) {
+    super();
+    this.onForegroundCb = onForegroundCb;
+    this.onBackgroundCb = onBackgroundCb;
+  }
+
+  public onAbilityCreate(_ability: UIAbility): void {}
+  public onWindowStageCreate(_ability: UIAbility, _windowStage: window.WindowStage): void {}
+  public onWindowStageActive(_ability: UIAbility, _windowStage: window.WindowStage): void {}
+  public onWindowStageInactive(_ability: UIAbility, _windowStage: window.WindowStage): void {}
+  public onWindowStageDestroy(_ability: UIAbility, _windowStage: window.WindowStage): void {}
+  public onAbilityDestroy(_ability: UIAbility): void {}
+  public onAbilityContinue(_ability: UIAbility): void {}
+
+  public onAbilityForeground(_ability: UIAbility): void {
+    this.onForegroundCb();
+  }
+
+  public onAbilityBackground(_ability: UIAbility): void {
+    this.onBackgroundCb();
+  }
 }
 
 function logInfo(msg: string): void {
@@ -195,34 +256,34 @@ function describeError(err: Error | BusinessError | Object | string | null | und
   }
 }
 
-function formatRateBps(bps: number): string {
-  if (!Number.isFinite(bps) || bps <= 0) {
-    return '0 B/s';
-  }
-  if (bps >= 1024 * 1024) {
-    return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
-  }
-  if (bps >= 1024) {
-    return `${(bps / 1024).toFixed(1)} KB/s`;
-  }
-  return `${Math.round(bps)} B/s`;
-}
-
 /**
- * Stateful HarmonyOS host provider bridging `NshSurface` events to native HarmonyOS kits
- * and coordinating cross-process `tunFd` handoff with `EasyTierVpnExtensionAbility`.
+ * Stateful HarmonyOS host provider bridging `NshSurface` events to native HarmonyOS kits,
+ * coordinating cross-process `:vpn` EasyTier lifecycle & 1Hz telemetry with
+ * `EasyTierVpnExtensionAbility`, and managing the `Paws`-aligned `VpnContinuousTask`.
  */
 export class EasyTierHostProvider {
   private readonly surface: NshSurface;
   private readonly context: common.UIAbilityContext;
   private activeGeneration: number = 0;
-  private backgroundRunning: boolean = false;
   private knockSharePayload: string = '';
   private knockShareRegistered: boolean = false;
   private disposed: boolean = false;
+  private isForeground: boolean = true;
+  private vpnSessionActive: boolean = false;
+  private connectedVpnInstanceId: string = '';
+  private liveViewActiveNonTun: boolean = false;
+  private lifecycleCallbackId: number = -1;
   private pendingStart?: PendingVpnStartAttempt;
   private vpnStateSubscriber?: commonEventManager.CommonEventSubscriber;
   private vpnObserver?: vpnExtension.VpnObserver;
+  private cachedTraffic: EasyTierTrafficSnapshot = {
+    downloadBytes: 0,
+    uploadBytes: 0,
+    downloadSpeed: 0,
+    uploadSpeed: 0,
+    networkTitle: 'EasyTier',
+  };
+  private lastTrafficSampleAtMs: number = 0;
 
   private readonly onVpnAuthResult = (authorized: boolean): void => {
     if (this.disposed || authorized) {
@@ -231,6 +292,8 @@ export class EasyTierHostProvider {
     const pending = this.pendingStart;
     if (pending !== undefined) {
       this.clearPendingStart();
+      this.vpnSessionActive = false;
+      this.connectedVpnInstanceId = '';
       const errEvent: HostVpnErrorEvent = {
         instanceId: pending.instanceId,
         attemptId: pending.attemptId,
@@ -239,6 +302,7 @@ export class EasyTierHostProvider {
       };
       logWarn(`VpnObserver reported authorization denied attempt=${pending.attemptId}`);
       this.surface.send('easytier.vpnError', errEvent);
+      this.stopContinuousTaskProtection();
     }
   };
 
@@ -266,8 +330,10 @@ export class EasyTierHostProvider {
 
   public attach(): void {
     this.disposed = false;
+    this.isForeground = true;
     this.subscribeVpnStateEvents();
     this.attachVpnObserverIfSupported();
+    this.registerAbilityLifecycle();
 
     this.surface.handle('easytier.vpnStart', (data: string | number | boolean | object | null, reply: NshHostReply): void => {
       const payload = (data ?? {}) as VpnStartPayload;
@@ -282,6 +348,16 @@ export class EasyTierHostProvider {
     this.surface.handle('easytier.vpnStop', (data: string | number | boolean | object | null, reply: NshHostReply): void => {
       const payload = (data ?? {}) as VpnStopPayload;
       this.handleVpnStop(payload)
+        .then((): void => {
+          const ok: HostOkReply = { ok: true };
+          reply.resolve(ok);
+        })
+        .catch((err: Error): void => reply.reject(describeError(err)));
+    });
+
+    this.surface.handle('easytier.vpnReconnect', (data: string | number | boolean | object | null, reply: NshHostReply): void => {
+      const payload = (data ?? {}) as VpnStartPayload;
+      this.handleVpnStart(payload)
         .then((): void => {
           const ok: HostOkReply = { ok: true };
           reply.resolve(ok);
@@ -346,13 +422,18 @@ export class EasyTierHostProvider {
       return;
     }
     this.disposed = true;
+    this.vpnSessionActive = false;
+    this.connectedVpnInstanceId = '';
+    this.liveViewActiveNonTun = false;
     this.clearPendingStart();
     this.unsubscribeVpnStateEvents();
     this.detachVpnObserver();
+    this.unregisterAbilityLifecycle();
 
     const names: string[] = [
       'easytier.vpnStart',
       'easytier.vpnStop',
+      'easytier.vpnReconnect',
       'easytier.vpnClearFence',
       'easytier.liveView',
       'easytier.qrScan',
@@ -363,13 +444,10 @@ export class EasyTierHostProvider {
       this.surface.handle(names[i], null);
     }
     this.unregisterKnockShare();
-    this.stopLiveViewAndBackground().catch((): void => {});
+    this.stopContinuousTaskProtection();
     logInfo('EasyTierHostProvider detached');
   }
 
-  /**
-   * Forward HarmonyOS `dlpAntiPeep` onlooker-status updates directly into the Rust UI store.
-   */
   public pushAntiPeepStatus(active: boolean): void {
     if (!this.disposed) {
       const ev: HostAntiPeepEvent = { active };
@@ -377,10 +455,6 @@ export class EasyTierHostProvider {
     }
   }
 
-  /**
-   * Push an incoming `easytier://v1/...` deep-link URI or raw TOML config into the Rust store
-   * (`easytier.importConfig`), optionally triggering immediate connection.
-   */
   public pushIncomingConfig(uriOrToml: string, autoconnect: boolean = false): void {
     const trimmed = uriOrToml.trim();
     if (this.disposed || trimmed.length === 0) {
@@ -390,6 +464,40 @@ export class EasyTierHostProvider {
       ? { uri: trimmed, autoconnect }
       : { toml: trimmed, autoconnect };
     this.surface.send('easytier.importConfig', ev);
+  }
+
+  private registerAbilityLifecycle(): void {
+    try {
+      const cb = new HostAbilityLifecycleCallback(
+        (): void => {
+          this.isForeground = true;
+          if (!this.disposed && this.hasEstablishedTunnel() && !vpnContinuousTask.isActive()) {
+            logInfo('EntryAbility returned to foreground with active VPN; restoring continuous task protection');
+            this.startContinuousTaskProtection();
+          }
+        },
+        (): void => {
+          this.isForeground = false;
+        },
+      );
+      this.lifecycleCallbackId = this.context.getApplicationContext().on('abilityLifecycle', cb);
+    } catch (err) {
+      logWarn(`abilityLifecycle registration unavailable: ${describeError(err as Error)}`);
+    }
+  }
+
+  private unregisterAbilityLifecycle(): void {
+    if (this.lifecycleCallbackId >= 0) {
+      const id = this.lifecycleCallbackId;
+      this.lifecycleCallbackId = -1;
+      try {
+        this.context.getApplicationContext().off('abilityLifecycle', id);
+      } catch {}
+    }
+  }
+
+  private hasEstablishedTunnel(): boolean {
+    return this.connectedVpnInstanceId.length > 0 || this.liveViewActiveNonTun;
   }
 
   private attachVpnObserverIfSupported(): void {
@@ -449,6 +557,105 @@ export class EasyTierHostProvider {
     }
   }
 
+  private updateTrafficFromTelemetryJson(rawJson: string): void {
+    try {
+      const probe = JSON.parse(rawJson) as TelemetryTrafficProbe;
+      const rxSpeed = typeof probe.rx_bps === 'number' && Number.isFinite(probe.rx_bps)
+        ? Math.max(0, probe.rx_bps)
+        : this.cachedTraffic.downloadSpeed;
+      const txSpeed = typeof probe.tx_bps === 'number' && Number.isFinite(probe.tx_bps)
+        ? Math.max(0, probe.tx_bps)
+        : this.cachedTraffic.uploadSpeed;
+
+      let peerRxBytes = 0;
+      let peerTxBytes = 0;
+      if (probe.peers && Array.isArray(probe.peers)) {
+        for (let i = 0; i < probe.peers.length; i++) {
+          const p = probe.peers[i];
+          if (typeof p.rx_bytes === 'number' && Number.isFinite(p.rx_bytes)) {
+            peerRxBytes += Math.max(0, p.rx_bytes);
+          }
+          if (typeof p.tx_bytes === 'number' && Number.isFinite(p.tx_bytes)) {
+            peerTxBytes += Math.max(0, p.tx_bytes);
+          }
+        }
+      }
+
+      const nowMs = Date.now();
+      const dtSecs = this.lastTrafficSampleAtMs > 0
+        ? Math.max(0, Math.min(10, (nowMs - this.lastTrafficSampleAtMs) / 1000))
+        : 0;
+      this.lastTrafficSampleAtMs = nowMs;
+
+      this.cachedTraffic = {
+        downloadBytes: Math.max(
+          this.cachedTraffic.downloadBytes + Math.round(rxSpeed * dtSecs),
+          peerRxBytes,
+        ),
+        uploadBytes: Math.max(
+          this.cachedTraffic.uploadBytes + Math.round(txSpeed * dtSecs),
+          peerTxBytes,
+        ),
+        downloadSpeed: rxSpeed,
+        uploadSpeed: txSpeed,
+        networkTitle: this.cachedTraffic.networkTitle,
+      };
+    } catch {}
+  }
+
+  private resetTrafficCounters(networkTitle?: string): void {
+    this.lastTrafficSampleAtMs = 0;
+    this.cachedTraffic = {
+      downloadBytes: 0,
+      uploadBytes: 0,
+      downloadSpeed: 0,
+      uploadSpeed: 0,
+      networkTitle: (networkTitle && networkTitle.trim().length > 0)
+        ? networkTitle.trim()
+        : this.cachedTraffic.networkTitle,
+    };
+  }
+
+  private startContinuousTaskProtection(): void {
+    if (this.disposed || !this.hasEstablishedTunnel()) {
+      return;
+    }
+    vpnContinuousTask
+      .start(
+        this.context,
+        (): EasyTierTrafficSnapshot => this.cachedTraffic,
+        (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
+          // Align 1:1 with Paws (`VpnPlugin.ets:1001-1018`):
+          // DATA_TRANSFER is scheduler protection, NOT the owner of the system VPN.
+          // HarmonyOS can cancel it for 10-minute low throughput while `:vpn` and `vpn-tun`
+          // stay healthy — keep the tunnel alive and re-acquire cleanly when appropriate!
+          hilog.warn(
+            LOG_DOMAIN,
+            LOG_TAG,
+            'continuous task protection ended; VPN remains active reason=%{public}d detail=%{public}s',
+            info.reason,
+            info.detailedReason === undefined ? '' : info.detailedReason.toString(),
+          );
+          if (!this.disposed && this.hasEstablishedTunnel() && this.isForeground) {
+            setTimeout((): void => {
+              if (!this.disposed && this.hasEstablishedTunnel() && this.isForeground) {
+                this.startContinuousTaskProtection();
+              }
+            }, 250);
+          }
+        },
+      )
+      .catch((err: Error): void => {
+        logError(`continuous VPN task start failed: ${describeError(err)}`);
+      });
+  }
+
+  private stopContinuousTaskProtection(): void {
+    vpnContinuousTask.stop().catch((err: Error): void => {
+      logWarn(`continuous VPN task stop warning: ${describeError(err)}`);
+    });
+  }
+
   private handleExtensionStateEvent(data: commonEventManager.CommonEventData): void {
     if (this.disposed || !data.data) {
       return;
@@ -466,23 +673,61 @@ export class EasyTierHostProvider {
       return;
     }
 
+    if (ev.kind === 'connecting') {
+      this.vpnSessionActive = true;
+      logInfo(`extension entered connecting phase instance=${ev.instanceId} gen=${ev.generation}`);
+      const connEv: HostVpnConnectingEvent = {
+        instanceId: ev.instanceId,
+        attemptId: ev.attemptId,
+        generation: ev.generation,
+      };
+      this.surface.send('easytier.vpnConnecting', connEv);
+      return;
+    }
+
     if (ev.kind === 'ready') {
+      this.vpnSessionActive = true;
+      this.connectedVpnInstanceId = ev.instanceId;
       this.clearPendingStart();
+      if (ev.telemetryJson && ev.telemetryJson.length > 2) {
+        this.updateTrafficFromTelemetryJson(ev.telemetryJson);
+      }
       logInfo(
-        `extension confirmed TUN ready instance=${ev.instanceId} attempt=${ev.attemptId} fd=${ev.tunFd} mode=${ev.engineMode ?? 'host-handoff'}`,
+        `extension confirmed TUN ready instance=${ev.instanceId} attempt=${ev.attemptId} fd=${ev.tunFd} ip=${ev.virtualIpv4 ?? ''} mode=${ev.engineMode ?? 'extension-embedded'}`,
       );
       const readyEv: HostVpnReadyEvent = {
         instanceId: ev.instanceId,
         attemptId: ev.attemptId,
         generation: ev.generation,
         tunFd: ev.tunFd,
-        engineMode: ev.engineMode ?? 'host-handoff',
+        engineMode: ev.engineMode ?? 'extension-embedded',
+        virtualIpv4: ev.virtualIpv4,
+        telemetryJson: ev.telemetryJson,
       };
       this.surface.send('easytier.vpnReady', readyEv);
+      // Start Paws-aligned `dataTransfer` continuous task ONLY once `:vpn` confirms tunnel ready!
+      this.startContinuousTaskProtection();
+      return;
+    }
+
+    if (ev.kind === 'telemetry') {
+      if (ev.telemetryJson && ev.telemetryJson.length > 2) {
+        this.updateTrafficFromTelemetryJson(ev.telemetryJson);
+        const telemetryEv: HostVpnTelemetryEvent = {
+          instanceId: ev.instanceId,
+          attemptId: ev.attemptId,
+          generation: ev.generation,
+          engineMode: ev.engineMode ?? 'extension-embedded',
+          telemetryJson: ev.telemetryJson,
+        };
+        this.surface.send('easytier.vpnTelemetry', telemetryEv);
+      }
       return;
     }
 
     if (ev.kind === 'error') {
+      this.vpnSessionActive = false;
+      this.connectedVpnInstanceId = '';
       this.clearPendingStart();
       const message = ev.message && ev.message.length > 0
         ? ev.message
@@ -495,12 +740,24 @@ export class EasyTierHostProvider {
         message,
       };
       this.surface.send('easytier.vpnError', errEv);
+      this.stopContinuousTaskProtection();
       return;
     }
 
     if (ev.kind === 'stopped') {
+      this.vpnSessionActive = false;
+      this.connectedVpnInstanceId = '';
       this.clearPendingStart();
-      logInfo(`extension confirmed VPN stopped instance=${ev.instanceId} (${ev.message ?? ''})`);
+      const reason = ev.message ?? 'stopped';
+      logInfo(`extension confirmed VPN stopped instance=${ev.instanceId} (${reason})`);
+      const stoppedEv: HostVpnStoppedEvent = {
+        instanceId: ev.instanceId,
+        attemptId: ev.attemptId,
+        generation: ev.generation,
+        message: reason,
+      };
+      this.surface.send('easytier.vpnStopped', stoppedEv);
+      this.stopContinuousTaskProtection();
     }
   }
 
@@ -529,7 +786,8 @@ export class EasyTierHostProvider {
     this.clearPendingStart();
     this.activeGeneration = payload.generation ?? (this.activeGeneration + 1);
     const attemptId = payload.attemptId ?? `att-${this.activeGeneration}`;
-    const timeoutMs = Math.max(5000, (payload.timeoutSecs ?? 15) * 1000);
+    const timeoutMs = Math.max(15000, (payload.timeoutSecs ?? 60) * 1000);
+    this.resetTrafficCounters(payload.networkName);
 
     // Userspace smoltcp (`no_tun = true`) bypasses kernel VPN extension creation cleanly.
     if (payload.noTun === true) {
@@ -546,12 +804,17 @@ export class EasyTierHostProvider {
       return;
     }
 
-    // Construct typed EasyTierTunRequest matching `EasyTierVpnExtensionAbility.ets`.
+    // Preserve empty `virtualIpv4` for DHCP profiles so `:vpn` negotiates the real DHCP IP
+    // before creating `vpn-tun` (never substitute a fake static IP!).
+    const rawV4 = (payload.virtualIpv4 ?? '').trim();
+    const isDhcp = payload.dhcp === true || rawV4.length === 0;
+
     const tunRequest: TunRequestPayload = {
       instanceId: payload.instanceId,
       attemptId,
       generation: this.activeGeneration,
-      virtualIpv4: payload.virtualIpv4 ?? '10.126.126.14',
+      dhcp: isDhcp,
+      virtualIpv4: isDhcp ? '' : rawV4,
       ipv4Prefix: payload.ipv4Prefix ?? 24,
       virtualIpv6: payload.virtualIpv6 && payload.virtualIpv6.length > 0 ? payload.virtualIpv6 : undefined,
       ipv6Prefix: payload.virtualIpv6 && payload.virtualIpv6.length > 0 ? (payload.ipv6Prefix ?? 64) : undefined,
@@ -576,15 +839,15 @@ export class EasyTierHostProvider {
     const want = this.buildVpnWant(wantParams);
 
     // Honor HarmonyOS API 24–26 first-use Pending-Promise consent invariants:
-    // NEVER treat `startVpnExtensionAbility()` resolution as tunnel readiness.
-    // Readiness (`easytier.vpnReady` with live `tunFd`) is emitted ONLY when
-    // `EasyTierVpnExtensionAbility` publishes `kind === 'ready'` after `VpnConnection.create()`
-    // returns `tunFd > 0` and socket/process protection succeeds.
+    // NEVER treat `startVpnExtensionAbility()` resolution as tunnel readiness, and
+    // NEVER start `VpnContinuousTask` until `:vpn` confirms `kind === 'ready'`.
     const capturedGen = this.activeGeneration;
     const timer = setTimeout((): void => {
       const pending = this.pendingStart;
       if (pending !== undefined && pending.generation === capturedGen && !this.disposed) {
         this.pendingStart = undefined;
+        this.vpnSessionActive = false;
+        this.connectedVpnInstanceId = '';
         logWarn(`VPN extension did not confirm TUN within ${timeoutMs}ms (attempt=${attemptId})`);
         const errEv: HostVpnErrorEvent = {
           instanceId: payload.instanceId,
@@ -593,6 +856,7 @@ export class EasyTierHostProvider {
           message: 'System VPN authorization or TUN creation timed out',
         };
         this.surface.send('easytier.vpnError', errEv);
+        this.stopContinuousTaskProtection();
       }
     }, timeoutMs);
 
@@ -606,13 +870,15 @@ export class EasyTierHostProvider {
     try {
       await vpnExtension.startVpnExtensionAbility(want);
       logInfo(
-        `startVpnExtensionAbility dispatched instance=${payload.instanceId} attempt=${attemptId} gen=${capturedGen}; awaiting TUN fd from extension`,
+        `startVpnExtensionAbility dispatched instance=${payload.instanceId} attempt=${attemptId} gen=${capturedGen} dhcp=${isDhcp}; awaiting TUN ready from :vpn`,
       );
     } catch (err) {
       const pending = this.pendingStart;
       if (pending !== undefined && pending.generation === capturedGen) {
         this.clearPendingStart();
       }
+      this.vpnSessionActive = false;
+      this.connectedVpnInstanceId = '';
       const msg = describeError(err as Error);
       logError(`startVpnExtensionAbility failed: ${msg}`);
       if (!this.disposed) {
@@ -624,11 +890,15 @@ export class EasyTierHostProvider {
         };
         this.surface.send('easytier.vpnError', errEv);
       }
+      this.stopContinuousTaskProtection();
       throw new Error(msg);
     }
   }
 
   private async handleVpnStop(payload: VpnStopPayload): Promise<void> {
+    this.vpnSessionActive = false;
+    this.connectedVpnInstanceId = '';
+    this.liveViewActiveNonTun = false;
     this.clearPendingStart();
     this.activeGeneration = Math.max(this.activeGeneration + 1, payload.generation ?? 0);
     const stopParams: Record<string, Object> = {};
@@ -640,91 +910,79 @@ export class EasyTierHostProvider {
     } catch (err) {
       logWarn(`stopVpnExtensionAbility warning: ${describeError(err as Error)}`);
     }
-    await this.stopLiveViewAndBackground();
+    await vpnContinuousTask.stop().catch((err: Error): void => {
+      logWarn(`continuous VPN task stop warning: ${describeError(err)}`);
+    });
   }
 
   private async handleClearFence(): Promise<void> {
+    if (this.vpnSessionActive || this.pendingStart !== undefined || this.connectedVpnInstanceId.length > 0) {
+      logWarn('ignoring easytier.vpnClearFence while an active/starting VPN session is live');
+      return;
+    }
     this.clearPendingStart();
     try {
       await vpnExtension.stopVpnExtensionAbility(this.buildVpnWant());
     } catch (err) {
       logWarn(`vpnClearFence stop warning: ${describeError(err as Error)}`);
     }
-    await this.stopLiveViewAndBackground();
+    await vpnContinuousTask.stop().catch((): void => {});
   }
 
   private async handleLiveView(payload: LiveViewPayload): Promise<void> {
     if (!payload.active) {
-      await this.stopLiveViewAndBackground();
+      this.liveViewActiveNonTun = false;
+      await vpnContinuousTask.stop().catch((err: Error): void => {
+        logWarn(`continuous VPN task stop on liveView=false warning: ${describeError(err)}`);
+      });
       return;
     }
 
-    await this.ensureBackgroundRunning();
+    const title = (payload.title && payload.title.trim().length > 0)
+      ? payload.title.trim()
+      : this.cachedTraffic.networkTitle;
+    const rxSpeed = typeof payload.rxBps === 'number' && Number.isFinite(payload.rxBps)
+      ? Math.max(0, payload.rxBps)
+      : this.cachedTraffic.downloadSpeed;
+    const txSpeed = typeof payload.txBps === 'number' && Number.isFinite(payload.txBps)
+      ? Math.max(0, payload.txBps)
+      : this.cachedTraffic.uploadSpeed;
 
-    const title = payload.title && payload.title.length > 0 ? payload.title : 'EasyTier';
-    const ipPart = payload.virtualIp ? `${payload.virtualIp} · ` : '';
-    const ratePart = `↓ ${formatRateBps(payload.rxBps ?? 0)}  ↑ ${formatRateBps(payload.txBps ?? 0)}`;
-    const statusText = payload.reconnecting
-      ? '重连中…'
-      : (payload.degraded ? `${ipPart}降级 · ${ratePart}` : `${ipPart}${ratePart}`);
-
-    try {
-      const req: notificationManager.NotificationRequest = {
-        id: LIVE_VIEW_NOTIFICATION_ID,
-        notificationSlotType: notificationManager.SlotType.LIVE_VIEW,
-        isOngoing: true,
-        isUnremovable: false,
-        content: {
-          notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-          normal: {
-            title: `EasyTier · ${title}`,
-            text: statusText,
-          },
-        },
+    // Update cached network title & instantaneous rates for `VpnContinuousTask`'s SYSTEM_LIVE_VIEW.
+    const nowMs = Date.now();
+    const dtSecs = this.lastTrafficSampleAtMs > 0
+      ? Math.max(0, Math.min(30, (nowMs - this.lastTrafficSampleAtMs) / 1000))
+      : 0;
+    if (this.connectedVpnInstanceId.length === 0) {
+      // Userspace `no_tun` mode: accumulate estimated bytes from liveView rate samples.
+      this.lastTrafficSampleAtMs = nowMs;
+      this.cachedTraffic = {
+        downloadBytes: this.cachedTraffic.downloadBytes + Math.round(rxSpeed * dtSecs),
+        uploadBytes: this.cachedTraffic.uploadBytes + Math.round(txSpeed * dtSecs),
+        downloadSpeed: rxSpeed,
+        uploadSpeed: txSpeed,
+        networkTitle: title,
       };
-      await notificationManager.publish(req);
-    } catch (err) {
-      logWarn(`LiveView notification publish failed: ${describeError(err as Error)}`);
-    }
-  }
-
-  private async ensureBackgroundRunning(): Promise<void> {
-    if (this.backgroundRunning) {
+      this.liveViewActiveNonTun = true;
+      if (!vpnContinuousTask.isActive()) {
+        this.startContinuousTaskProtection();
+      } else {
+        vpnContinuousTask.refreshProgress();
+      }
       return;
     }
-    try {
-      const info: wantAgent.WantAgentInfo = {
-        wants: [
-          {
-            bundleName: this.context.applicationInfo.name,
-            abilityName: 'EntryAbility',
-          },
-        ],
-        actionType: wantAgent.OperationType.START_ABILITY,
-        requestCode: 0,
-        actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
-      };
-      const agent = await wantAgent.getWantAgent(info);
-      await backgroundTaskManager.startBackgroundRunning(
-        this.context,
-        backgroundTaskManager.BackgroundMode.DATA_TRANSFER,
-        agent,
-      );
-      this.backgroundRunning = true;
-    } catch (err) {
-      logWarn(`startBackgroundRunning(DATA_TRANSFER) skipped: ${describeError(err as Error)}`);
-    }
-  }
 
-  private async stopLiveViewAndBackground(): Promise<void> {
-    try {
-      await notificationManager.cancel(LIVE_VIEW_NOTIFICATION_ID);
-    } catch {}
-    if (this.backgroundRunning) {
-      try {
-        await backgroundTaskManager.stopBackgroundRunning(this.context);
-      } catch {}
-      this.backgroundRunning = false;
+    this.cachedTraffic = {
+      downloadBytes: this.cachedTraffic.downloadBytes,
+      uploadBytes: this.cachedTraffic.uploadBytes,
+      downloadSpeed: rxSpeed > 0 ? rxSpeed : this.cachedTraffic.downloadSpeed,
+      uploadSpeed: txSpeed > 0 ? txSpeed : this.cachedTraffic.uploadSpeed,
+      networkTitle: title,
+    };
+    if (!vpnContinuousTask.isActive()) {
+      this.startContinuousTaskProtection();
+    } else {
+      vpnContinuousTask.refreshProgress();
     }
   }
 
@@ -784,8 +1042,6 @@ export class EasyTierHostProvider {
   }
 
   private async listInstalledApps(): Promise<InstalledAppInfo[]> {
-    // Public HarmonyOS SDK restricts enumerating third-party installed bundles; verify
-    // self bundle visibility and let the Rust UI fall back to curated/manual bundle IDs.
     try {
       const selfInfo: bundleManager.BundleInfo = await bundleManager.getBundleInfoForSelf(
         bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION,
@@ -798,10 +1054,6 @@ export class EasyTierHostProvider {
   }
 }
 
-/**
- * Convenience helper attaching all EasyTier host handlers to an `NshSurface`.
- * Returns a cleanup callback to invoke from `aboutToDisappear()`.
- */
 export function attachEasyTierHostBridge(
   surface: NshSurface,
   context: common.UIAbilityContext,

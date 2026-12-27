@@ -1,0 +1,6 @@
+{
+  "name": "libeasytier_vpn_napi.so",
+  "types": "./Index.d.ts",
+  "version": "0.1.0",
+  "description": "HarmonyOS N-API shim exposing embedded EasyTier v2.7.2 C-ABI inside VpnExtensionAbility (:vpn) process"
+}
