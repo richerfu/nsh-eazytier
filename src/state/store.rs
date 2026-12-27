@@ -4,9 +4,9 @@
 //! `share_codec`) with `crate::platform` (`PlatformBridge`, `SingleTunGuard`, `NetworkChangeWatchdog`)
 //! via fine-grained `nsh_core::Signal`s so UI components re-render only affected subtrees.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use easytier_gui_core::{
@@ -102,6 +102,10 @@ pub enum PhoneRoute {
         page: PhoneEditorPage,
     },
     ConnectorsAcl(Uuid),
+    SettingsAppearance,
+    SettingsTunnel,
+    SettingsLogs,
+    SettingsPrivacy,
     SplitTunnel,
     About,
 }
@@ -117,12 +121,11 @@ pub enum PeerFilter {
     HighLoss,
 }
 
-/// Sub-tabs inside the New / Import modal/sheet.
+/// Sub-tabs inside the New / Import modal/sheet (official EasyTier v2.7.2 modes, zero snapshots).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ImportTab {
     #[default]
     QuickCreate,
-    PublicNodes,
     Clipboard,
     TempCredential,
     ConfigServer,
@@ -133,7 +136,6 @@ pub enum ImportTab {
 pub enum NewImportTab {
     #[default]
     Blank,
-    SharedNodes,
     ClipboardOrFile,
     TempCredential,
     ConfigServer,
@@ -143,7 +145,6 @@ impl From<NewImportTab> for ImportTab {
     fn from(tab: NewImportTab) -> Self {
         match tab {
             NewImportTab::Blank => Self::QuickCreate,
-            NewImportTab::SharedNodes => Self::PublicNodes,
             NewImportTab::ClipboardOrFile => Self::Clipboard,
             NewImportTab::TempCredential => Self::TempCredential,
             NewImportTab::ConfigServer => Self::ConfigServer,
@@ -155,7 +156,6 @@ impl From<ImportTab> for NewImportTab {
     fn from(tab: ImportTab) -> Self {
         match tab {
             ImportTab::QuickCreate => Self::Blank,
-            ImportTab::PublicNodes => Self::SharedNodes,
             ImportTab::Clipboard => Self::ClipboardOrFile,
             ImportTab::TempCredential => Self::TempCredential,
             ImportTab::ConfigServer => Self::ConfigServer,
@@ -163,23 +163,31 @@ impl From<ImportTab> for NewImportTab {
     }
 }
 
-/// 4 categories in the dedicated Desktop macOS Preferences window (`760×560pt`).
+/// 5 categories in the dedicated Desktop macOS Preferences window (`760×560pt`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsCategory {
     #[default]
     General,
     Engine,
+    Logs,
     Privacy,
     About,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 4] = [Self::General, Self::Engine, Self::Privacy, Self::About];
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Engine,
+        Self::Logs,
+        Self::Privacy,
+        Self::About,
+    ];
 
     pub const fn title_key(self) -> &'static str {
         match self {
             Self::General => "settings.cat.general",
             Self::Engine => "settings.cat.engine",
+            Self::Logs => "settings.cat.logs",
             Self::Privacy => "settings.cat.privacy",
             Self::About => "settings.cat.about",
         }
@@ -283,7 +291,9 @@ struct StoreServices {
     engine: Arc<EngineManager>,
     platform: Arc<dyn PlatformBridge>,
     single_tun: Arc<SingleTunGuard>,
+    extension_hosted_ids: Mutex<HashSet<Uuid>>,
     watchdog: Mutex<NetworkChangeWatchdog>,
+    last_incoming_import: Mutex<Option<(String, Instant)>>,
     log_store: Mutex<LogStore>,
     next_toast_id: Mutex<u64>,
     telemetry_started: Mutex<bool>,
@@ -352,6 +362,13 @@ pub struct AppStore {
     pub log_instance_filter: Signal<Option<Uuid>>,
     pub expanded_event_ids: Signal<HashSet<u64>>,
     pub probe_busy: Signal<bool>,
+    pub tcp_probe_loading: Signal<bool>,
+    pub http_probe_loading: Signal<bool>,
+    pub dns_probe_loading: Signal<bool>,
+    pub stun_probe_loading: Signal<bool>,
+    pub public_ip_loading: Signal<bool>,
+    pub config_server_loading: Signal<bool>,
+    pub service_op_loading: Signal<bool>,
     pub probe_tcp_result: Signal<Option<TcpProbeResult>>,
     pub probe_http_result: Signal<Option<HttpProbeResult>>,
     pub probe_dns_result: Signal<Option<DnsProbeResult>>,
@@ -362,8 +379,11 @@ pub struct AppStore {
     pub service_config_dir: Signal<String>,
     pub service_log_dir: Signal<String>,
 
-    // Overlays, Command Palette, Hero Menu & Toasts
+    // Overlays, Form Validation, Session Reset, Command Palette, Hero Menu & Toasts
     pub active_modal: Signal<ModalKind>,
+    pub modal_session_gen: Signal<u64>,
+    pub modal_field_errors: Signal<BTreeMap<String, String>>,
+    pub editor_field_errors: Signal<BTreeMap<String, String>>,
     pub command_open: Signal<bool>,
     pub command_query: Signal<String>,
     pub hero_menu_open: Signal<bool>,
@@ -407,14 +427,86 @@ fn should_use_simulated_driver() -> bool {
     false
 }
 
+/// Returns `true` only when demo showcase profiles should be seeded (headless UI tests or
+/// explicit `EASYTIER_SEED_DEMO=1`). Real user launches start with Zero-Data First-Launch
+/// Onboarding so unconnectable fake showcase profiles never pollute production devices.
+fn should_seed_demo_profiles() -> bool {
+    if let Ok(flag) = std::env::var("EASYTIER_SEED_DEMO") {
+        return matches!(
+            flag.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        );
+    }
+    should_use_simulated_driver()
+}
+
+/// Identifies the 4 legacy fake showcase profiles previously auto-seeded on first launch so
+/// upgrading an installed device automatically cleans them out without touching real user configs.
+fn is_legacy_fake_demo_profile(cfg: &NetworkConfig) -> bool {
+    match cfg.instance_name.as_str() {
+        "prod-mesh-hq" => cfg.peers.iter().any(|p| {
+            p.peer_public_key.as_deref() == Some("k8Z4pQ9wN2mR5vT8xY1bC3dF6hJ0lM4nP7qS9uW2zA0=")
+        }),
+        "home-lab-nas" => cfg.network_secret.as_deref() == Some("home_lab_secret_99"),
+        "corp-staging-ro" => cfg.network_secret.as_deref() == Some("${ET_CORP_STAGING_SECRET}"),
+        "guest-temp-debug" => {
+            cfg.secure_mode.enabled
+                && cfg.auth_mode == easytier_gui_core::AuthMode::TempCredential
+        }
+        _ => false,
+    }
+}
+
+fn purge_legacy_fake_demo_profiles(
+    storage: &ProfileStorage,
+    persisted: &mut PersistedAppState,
+    profiles: &mut Vec<NetworkConfig>,
+) {
+    let mut removed_ids = HashSet::new();
+    profiles.retain(|p| {
+        if is_legacy_fake_demo_profile(p) {
+            let _ = storage.delete_profile(p.instance_id);
+            removed_ids.insert(p.instance_id);
+            false
+        } else {
+            true
+        }
+    });
+    if !removed_ids.is_empty() {
+        persisted.profile_order.retain(|id| !removed_ids.contains(id));
+        persisted
+            .enabled_instance_ids
+            .retain(|id| !removed_ids.contains(id));
+        persisted
+            .profile_meta
+            .retain(|id, _| !removed_ids.contains(id));
+        if persisted
+            .selected_instance_id
+            .is_some_and(|id| removed_ids.contains(&id))
+        {
+            persisted.selected_instance_id = profiles.first().map(|p| p.instance_id);
+        }
+        let _ = storage.save_state(persisted);
+    }
+}
+
 impl AppStore {
     /// Creates a live [`AppStore`] backed by the OS default app data directory.
     pub fn new() -> Self {
         Self::with_storage(ProfileStorage::default_app_dir())
     }
 
+    /// Creates an [`AppStore`] guaranteed to seed the showcase demo profiles when empty.
+    pub fn new_with_demo_profiles() -> Self {
+        Self::with_storage_and_seed_policy(ProfileStorage::default_app_dir(), true)
+    }
+
     /// Creates a test/isolated [`AppStore`] backed by a custom [`ProfileStorage`].
     pub fn with_storage(storage: ProfileStorage) -> Self {
+        Self::with_storage_and_seed_policy(storage, should_seed_demo_profiles())
+    }
+
+    fn with_storage_and_seed_policy(storage: ProfileStorage, seed_demo: bool) -> Self {
         let target_platform = detect_target_platform();
         let platform_caps = PlatformCapabilities::for_platform(target_platform);
         let platform_bridge = create_platform_bridge_with_dir(
@@ -423,13 +515,17 @@ impl AppStore {
         );
         let (default_cfg_dir, default_log_dir) = load_service_dirs(&storage);
 
-        let persisted = storage.load_state().unwrap_or_default();
+        let mut persisted = storage.load_state().unwrap_or_default();
         let mut loaded_profiles = storage.load_profiles(&persisted).unwrap_or_default();
-        if loaded_profiles.is_empty() {
-            loaded_profiles = ProfileStorage::seed_sample_profiles();
-            for p in &loaded_profiles {
-                let _ = storage.save_profile(p);
+        if seed_demo {
+            if loaded_profiles.is_empty() {
+                loaded_profiles = ProfileStorage::seed_sample_profiles();
+                for p in &loaded_profiles {
+                    let _ = storage.save_profile(p);
+                }
             }
+        } else {
+            purge_legacy_fake_demo_profiles(&storage, &mut persisted, &mut loaded_profiles);
         }
 
         let initial_selected = persisted
@@ -464,7 +560,9 @@ impl AppStore {
             engine,
             platform: platform_bridge,
             single_tun,
+            extension_hosted_ids: Mutex::new(HashSet::new()),
             watchdog: Mutex::new(NetworkChangeWatchdog::default()),
+            last_incoming_import: Mutex::new(None),
             log_store: Mutex::new(log_store),
             next_toast_id: Mutex::new(1),
             telemetry_started: Mutex::new(false),
@@ -524,6 +622,13 @@ impl AppStore {
             log_instance_filter: signal(None),
             expanded_event_ids: signal(HashSet::new()),
             probe_busy: signal(false),
+            tcp_probe_loading: signal(false),
+            http_probe_loading: signal(false),
+            dns_probe_loading: signal(false),
+            stun_probe_loading: signal(false),
+            public_ip_loading: signal(false),
+            config_server_loading: signal(false),
+            service_op_loading: signal(false),
             probe_tcp_result: signal(None),
             probe_http_result: signal(None),
             probe_dns_result: signal(None),
@@ -534,6 +639,9 @@ impl AppStore {
             service_config_dir: signal(default_cfg_dir),
             service_log_dir: signal(default_log_dir),
             active_modal: signal(ModalKind::None),
+            modal_session_gen: signal(1),
+            modal_field_errors: signal(BTreeMap::new()),
+            editor_field_errors: signal(BTreeMap::new()),
             command_open: signal(false),
             command_query: signal(String::new()),
             hero_menu_open: signal(false),
@@ -553,6 +661,61 @@ impl AppStore {
 
     fn svc(&self) -> Arc<StoreServices> {
         self.services.with(|s| s.clone())
+    }
+
+    /// Returns `true` when `cfg` must execute inside an isolated OS VPN Extension process
+    /// (HarmonyOS `EasyTierVpnExtensionAbility` `:vpn` or iOS `NEPacketTunnelProvider`, where
+    /// `tunFd`, socket protection, and the 50 MB NetworkExtension memory budget live) rather
+    /// than spawning a duplicate unprotected engine in the UI process.
+    fn uses_out_of_process_vpn_extension(&self, cfg: &NetworkConfig) -> bool {
+        platform_uses_out_of_process_vpn_extension(
+            self.target_platform,
+            cfg.flags.enable_tun,
+            self.driver_kind.get_untracked().is_simulated(),
+        )
+    }
+
+    fn is_extension_hosted(&self, id: Uuid) -> bool {
+        self.svc()
+            .extension_hosted_ids
+            .lock()
+            .map(|set| set.contains(&id))
+            .unwrap_or(false)
+    }
+
+    fn set_extension_hosted(&self, id: Uuid, hosted: bool) {
+        if let Ok(mut set) = self.svc().extension_hosted_ids.lock() {
+            if hosted {
+                set.insert(id);
+            } else {
+                set.remove(&id);
+            }
+        }
+    }
+
+    fn suppress_watchdog_self_vpn_flaps(&self) {
+        if let Ok(mut wd) = self.svc().watchdog.lock() {
+            wd.suppress_for(Duration::from_secs(3));
+        }
+    }
+
+    /// Deduplicates identical incoming `easytier://` deep links or `easytier.importConfig` host
+    /// payloads delivered within `1500ms` (e.g. `onCreate` + `onNewWant` double delivery).
+    fn should_dedup_incoming_import(&self, trimmed: &str) -> bool {
+        if trimmed.is_empty() {
+            return true;
+        }
+        let now = Instant::now();
+        if let Ok(mut guard) = self.svc().last_incoming_import.lock() {
+            if let Some((ref prev, ts)) = *guard
+                && prev == trimmed
+                && now.saturating_duration_since(ts) < Duration::from_millis(1500)
+            {
+                return true;
+            }
+            *guard = Some((trimmed.to_string(), now));
+        }
+        false
     }
 
     /// Spawns an async task under the application root [`Owner`] so re-rendering a local
@@ -598,37 +761,37 @@ impl AppStore {
 
     pub fn profile_by_id(&self, id: Uuid) -> Option<NetworkConfig> {
         self.profiles
-            .get_untracked()
-            .into_iter()
-            .find(|p| p.instance_id == id)
+            .with(|list| list.iter().find(|p| p.instance_id == id).cloned())
+    }
+
+    pub fn profile_by_id_untracked(&self, id: Uuid) -> Option<NetworkConfig> {
+        self.profiles
+            .with_untracked(|list| list.iter().find(|p| p.instance_id == id).cloned())
     }
 
     pub fn connection_state(&self, id: Uuid) -> ConnectionState {
         self.runtime_states
-            .get()
-            .get(&id)
-            .cloned()
+            .with(|map| map.get(&id).cloned())
             .unwrap_or(ConnectionState::Disconnected)
+    }
+
+    pub fn is_profile_busy(&self, id: Uuid) -> bool {
+        self.connection_state(id).is_busy()
     }
 
     pub fn connection_state_untracked(&self, id: Uuid) -> ConnectionState {
         self.runtime_states
-            .get_untracked()
-            .get(&id)
-            .cloned()
+            .with_untracked(|map| map.get(&id).cloned())
             .unwrap_or(ConnectionState::Disconnected)
     }
 
     pub fn running_info(&self, id: Uuid) -> Option<RunningInstanceInfo> {
-        self.runtime_infos.get().get(&id).cloned()
+        self.runtime_infos.with(|map| map.get(&id).cloned())
     }
 
     pub fn active_connection_count(&self) -> usize {
         self.runtime_states
-            .get_untracked()
-            .values()
-            .filter(|s| s.is_connected())
-            .count()
+            .with(|map| map.values().filter(|s| s.is_connected()).count())
     }
 
     pub fn has_any_error(&self) -> bool {
@@ -680,6 +843,22 @@ impl AppStore {
             self.command_open.set(false);
             self.desktop_settings_open.set(true);
         });
+    }
+
+    /// Opens `Settings -> Logs & Diagnostics` across Desktop (`Preferences -> Logs`),
+    /// Phone (`Settings` tab + push `PhoneRoute::SettingsLogs`), and Pad (`Settings` tab).
+    pub fn open_logs_settings(&self, is_desktop: bool, is_phone: bool) {
+        if is_desktop {
+            self.open_desktop_settings_category(SettingsCategory::Logs);
+        } else if is_phone {
+            self.navigate_tab(NavTab::Settings);
+            self.push_phone_route(PhoneRoute::SettingsLogs);
+        } else {
+            batch(|| {
+                self.settings_category.set(SettingsCategory::Logs);
+                self.navigate_tab(NavTab::Settings);
+            });
+        }
     }
 
     pub fn navigate_tab(&self, tab: NavTab) {
@@ -773,7 +952,7 @@ impl AppStore {
     /// Global back-gesture / Escape handler consuming overlays -> Phone NavStack -> false.
     pub fn handle_back_press(&self) -> bool {
         if self.active_modal.get_untracked() != ModalKind::None {
-            self.active_modal.set(ModalKind::None);
+            self.close_modal();
             return true;
         }
         if self.command_open.get_untracked() {
@@ -804,15 +983,22 @@ impl AppStore {
 
     /// Toggles a network's connection state (driven by Hero Top-Right `MasterSwitch`,
     /// Sidebar play/stop icon, Tray, or `Cmd/Ctrl+Enter`).
+    ///
+    /// Tapping the switch while `Authorizing` or `Connecting` cancels the in-flight attempt
+    /// immediately back to `Disconnected`; taps are ignored only during `Disconnecting` teardown.
     pub fn toggle_network(&self, id: Uuid) {
         let state = self.connection_state_untracked(id);
-        if state.is_busy() {
-            return;
-        }
-        if state.is_connected() {
-            self.disconnect_network(id);
-        } else {
-            self.connect_network(id);
+        match state {
+            ConnectionState::Authorizing | ConnectionState::Connecting => {
+                self.cancel_connecting(id);
+            }
+            ConnectionState::Disconnecting => {}
+            _ if state.is_connected() => {
+                self.disconnect_network(id);
+            }
+            _ => {
+                self.connect_network(id);
+            }
         }
     }
 
@@ -876,8 +1062,12 @@ impl AppStore {
             .clone()
             .unwrap_or_else(|| generate_toml(&cfg, false));
         let split_policy = self.settings.get_untracked().split_tunnel;
-        let needs_os_auth = cfg.flags.enable_tun && !self.platform_caps.supports_service_mode;
+        let out_of_process_vpn = self.uses_out_of_process_vpn_extension(&cfg);
+        let needs_os_auth =
+            out_of_process_vpn || (cfg.flags.enable_tun && !self.platform_caps.supports_service_mode);
 
+        self.suppress_watchdog_self_vpn_flaps();
+        self.set_extension_hosted(id, out_of_process_vpn);
         self.set_instance_state(
             id,
             if needs_os_auth {
@@ -893,46 +1083,169 @@ impl AppStore {
             haptic(Haptic::Impact(HapticImpact::Light));
         }
 
-        self.spawn_app(async move {
-            if needs_os_auth {
-                if let Err(err) = svc.platform.begin_vpn_auth(&attempt, &toml_text, &split_policy) {
-                    if svc.single_tun.is_current(gen_id) {
-                        store.set_instance_state(
-                            id,
-                            ConnectionState::Error(StructuredError::new(
-                                "VPN_AUTH_FAILED",
-                                err.clone(),
-                                format!("系统 VPN 授权失败：{err}"),
-                            )),
-                        );
-                    }
-                    return;
+        if out_of_process_vpn {
+            // HarmonyOS `:vpn` extension and iOS `NEPacketTunnelProvider` own `tunFd`, socket
+            // protection, and the in-extension `EmbeddedEasyTierDriver` via C-ABI FFI / N-API.
+            // Do NOT start a second unprotected engine in the UI process!
+            if let Err(err) = svc.platform.begin_vpn_auth(&attempt, &toml_text, &split_policy) {
+                self.set_extension_hosted(id, false);
+                if svc.single_tun.is_current(gen_id) {
+                    self.set_instance_state(
+                        id,
+                        ConnectionState::Error(StructuredError::new(
+                            "VPN_AUTH_FAILED",
+                            err.clone(),
+                            format!("系统 VPN 授权失败：{err}"),
+                        )),
+                    );
                 }
-                // Honest async authorization window before entering Connecting.
-                timer(Duration::from_millis(240)).await;
-                if !svc.single_tun.is_current(gen_id) {
-                    return;
-                }
-                store.set_instance_state(id, ConnectionState::Connecting);
             }
+            return;
+        }
 
-            // Honest async handshake duration (`~480ms` in preview, real wait on live driver).
-            let driver = svc.engine.driver();
-            let cfg_clone = cfg.clone();
-            let toml_clone = toml_text.clone();
-            let start_handle = shared_tokio_runtime().spawn(async move {
-                let res = driver.start_instance(&cfg_clone, &toml_clone, None).await;
-                if res.is_ok() {
-                    let info = driver.collect_info(&[cfg_clone.instance_id]).await.ok();
-                    (Ok(()), info)
-                } else {
-                    (res, None)
+        let is_sim = svc.engine.driver_kind().is_simulated();
+        let android_pre_tun_start =
+            matches!(self.target_platform, TargetPlatform::Android) && cfg.flags.enable_tun && !is_sim;
+        self.spawn_app(async move {
+            let joined = if android_pre_tun_start {
+                // Android runs `EmbeddedEasyTierDriver` in-process (sockets excluded from VPN loop
+                // via `VpnService.Builder.addDisallowedApplication`). Start the engine BEFORE
+                // calling `begin_vpn_auth` so DHCP leases a real virtual IPv4 + peer routes first;
+                // once `EasyTierVpnService` establishes `tun0` with that real IP, `on_vpn_ready`
+                // delivers `Some(tun_fd)` directly to `driver.attach_tun_fd(id, tun_fd)`!
+                let driver = svc.engine.driver();
+                let cfg_clone = cfg.clone();
+                let toml_clone = toml_text.clone();
+                let need_dhcp_lease = cfg.dhcp.is_enabled() || cfg.ipv4.is_none();
+                let prestart = shared_tokio_runtime()
+                    .spawn(async move {
+                        driver.start_instance(&cfg_clone, &toml_clone, None).await?;
+                        let mut latest_map = driver.collect_info(&[cfg_clone.instance_id]).await.ok();
+                        if need_dhcp_lease {
+                            for _ in 0..35 {
+                                let has_ip = latest_map
+                                    .as_ref()
+                                    .and_then(|m| m.get(&cfg_clone.instance_id))
+                                    .and_then(|i| i.node_info.virtual_ipv4.as_deref())
+                                    .is_some_and(|ip| !ip.trim().is_empty());
+                                if has_ip {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                latest_map = driver.collect_info(&[cfg_clone.instance_id]).await.ok();
+                            }
+                        }
+                        Ok::<_, anyhow::Error>(latest_map)
+                    })
+                    .await;
+
+                if !svc.single_tun.is_current(gen_id) {
+                    let drv = svc.engine.driver();
+                    drop(shared_tokio_runtime().spawn(async move {
+                        let _ = drv.stop_instance(id).await;
+                    }));
+                    return;
                 }
-            });
 
-            // Minimum visible transition time so the UI never snaps in 0ms.
-            timer(Duration::from_millis(480)).await;
-            let joined = start_handle.await;
+                match prestart {
+                    Ok(Ok(maybe_map)) => {
+                        let mut bootstrap_cfg = cfg.clone();
+                        if let Some(ref map) = maybe_map
+                            && let Some(info) = map.get(&id)
+                        {
+                            if let Some(ref leased_ip) = info.node_info.virtual_ipv4
+                                && !leased_ip.trim().is_empty()
+                            {
+                                bootstrap_cfg.ipv4 = Some(leased_ip.clone());
+                            }
+                            for sr in &info.subnet_routes {
+                                let cidr = sr.mapped_cidr.as_ref().unwrap_or(&sr.cidr);
+                                if !bootstrap_cfg.routes.contains(cidr) {
+                                    bootstrap_cfg.routes.push(cidr.clone());
+                                }
+                            }
+                        }
+                        let vpn_bootstrap_toml = generate_toml(&bootstrap_cfg, false);
+                        if let Err(err) = svc.platform.begin_vpn_auth(
+                            &attempt,
+                            &vpn_bootstrap_toml,
+                            &split_policy,
+                        ) {
+                            let drv = svc.engine.driver();
+                            drop(shared_tokio_runtime().spawn(async move {
+                                let _ = drv.stop_instance(id).await;
+                            }));
+                            if svc.single_tun.is_current(gen_id) {
+                                store.set_instance_state(
+                                    id,
+                                    ConnectionState::Error(StructuredError::new(
+                                        "VPN_AUTH_FAILED",
+                                        err.clone(),
+                                        format!("系统 VPN 授权失败：{err}"),
+                                    )),
+                                );
+                            }
+                            return;
+                        }
+                        if !svc.single_tun.is_current(gen_id) {
+                            let drv = svc.engine.driver();
+                            drop(shared_tokio_runtime().spawn(async move {
+                                let _ = drv.stop_instance(id).await;
+                            }));
+                            return;
+                        }
+                        store.set_instance_state(id, ConnectionState::Connecting);
+                        Ok((Ok(()), maybe_map))
+                    }
+                    Ok(Err(e)) => Ok((Err(e), None)),
+                    Err(je) => Err(je),
+                }
+            } else {
+                if needs_os_auth {
+                    if let Err(err) =
+                        svc.platform.begin_vpn_auth(&attempt, &toml_text, &split_policy)
+                    {
+                        if svc.single_tun.is_current(gen_id) {
+                            store.set_instance_state(
+                                id,
+                                ConnectionState::Error(StructuredError::new(
+                                    "VPN_AUTH_FAILED",
+                                    err.clone(),
+                                    format!("系统 VPN 授权失败：{err}"),
+                                )),
+                            );
+                        }
+                        return;
+                    }
+                    if is_sim {
+                        timer(Duration::from_millis(60)).await;
+                    }
+                    if !svc.single_tun.is_current(gen_id) {
+                        return;
+                    }
+                    store.set_instance_state(id, ConnectionState::Connecting);
+                }
+
+                let driver = svc.engine.driver();
+                let cfg_clone = cfg.clone();
+                let toml_clone = toml_text.clone();
+                let start_handle = shared_tokio_runtime().spawn(async move {
+                    let res = driver.start_instance(&cfg_clone, &toml_clone, None).await;
+                    if res.is_ok() {
+                        let info = driver.collect_info(&[cfg_clone.instance_id]).await.ok();
+                        (Ok(()), info)
+                    } else {
+                        (res, None)
+                    }
+                });
+
+                // Zero artificial delay on the real EmbeddedEasyTierDriver; keep a brief 160ms
+                // window only on SimulatedPreview so headless tests can assert & cancel Connecting.
+                if is_sim {
+                    timer(Duration::from_millis(160)).await;
+                }
+                start_handle.await
+            };
 
             if !svc.single_tun.is_current(gen_id) {
                 // Cancelled mid-flight: ensure driver is stopped.
@@ -998,9 +1311,11 @@ impl AppStore {
             return;
         }
         let svc = self.svc();
+        self.set_extension_hosted(id, false);
         let gen_id = svc.single_tun.cancel_or_stop(id);
         let _ = svc.platform.cancel_or_stop_vpn(id, gen_id);
         self.set_instance_state(id, ConnectionState::Disconnected);
+        self.sync_platform_live_status();
         self.show_toast(
             "connect-cancel",
             ToastKind::Info,
@@ -1016,22 +1331,35 @@ impl AppStore {
         }
         let store = *self;
         let svc = self.svc();
+        let was_ext = self.is_extension_hosted(id);
+        self.set_extension_hosted(id, false);
         let gen_id = svc.single_tun.cancel_or_stop(id);
         self.set_instance_state(id, ConnectionState::Disconnecting);
         let _ = svc.platform.cancel_or_stop_vpn(id, gen_id);
 
+        let is_sim = svc.engine.driver_kind().is_simulated();
         self.spawn_app(async move {
-            let driver = svc.engine.driver();
-            let stop_handle = shared_tokio_runtime().spawn(async move {
-                driver.stop_instance(id).await
-            });
-            // Honest async disconnect duration (`~460ms`, zero 0ms snap).
-            timer(Duration::from_millis(460)).await;
-            let _ = stop_handle.await;
+            if !was_ext {
+                let driver = svc.engine.driver();
+                let stop_handle = shared_tokio_runtime().spawn(async move {
+                    driver.stop_instance(id).await
+                });
+                if is_sim {
+                    timer(Duration::from_millis(80)).await;
+                }
+                let _ = stop_handle.await;
+            } else if is_sim {
+                timer(Duration::from_millis(80)).await;
+            } else {
+                timer(Duration::from_millis(40)).await;
+            }
 
             batch(|| {
                 store.set_instance_state(id, ConnectionState::Disconnected);
                 store.runtime_infos.update(|map| {
+                    map.remove(&id);
+                });
+                store.traffic_history.update(|map| {
                     map.remove(&id);
                 });
                 store.pending_reconnect_ids.update(|set| {
@@ -1045,26 +1373,37 @@ impl AppStore {
 
     /// Serializes `disconnecting(from_id) -> connecting(to_id)` for Single-TUN platforms.
     pub fn perform_tunnel_switch(&self, from_id: Uuid, to_id: Uuid) {
-        self.active_modal.set(ModalKind::None);
+        self.close_modal();
         self.select_profile(to_id);
         let store = *self;
         let svc = self.svc();
+        let was_ext = self.is_extension_hosted(from_id);
+        self.set_extension_hosted(from_id, false);
         let gen_id = svc.single_tun.cancel_or_stop(from_id);
         self.set_instance_state(from_id, ConnectionState::Disconnecting);
         let _ = svc.platform.cancel_or_stop_vpn(from_id, gen_id);
 
+        let is_sim = svc.engine.driver_kind().is_simulated();
         self.spawn_app(async move {
-            let driver = svc.engine.driver();
-            let _ = shared_tokio_runtime()
-                .spawn(async move { driver.stop_instance(from_id).await })
-                .await;
-            timer(Duration::from_millis(380)).await;
+            if !was_ext {
+                let driver = svc.engine.driver();
+                let _ = shared_tokio_runtime()
+                    .spawn(async move { driver.stop_instance(from_id).await })
+                    .await;
+            }
+            if is_sim {
+                timer(Duration::from_millis(80)).await;
+            }
             batch(|| {
                 store.set_instance_state(from_id, ConnectionState::Disconnected);
                 store.runtime_infos.update(|map| {
                     map.remove(&from_id);
                 });
+                store.traffic_history.update(|map| {
+                    map.remove(&from_id);
+                });
             });
+            store.sync_platform_live_status();
             store.connect_network(to_id);
         });
     }
@@ -1086,6 +1425,14 @@ impl AppStore {
                 health: HealthState::Reconnecting,
             },
         );
+        if self.is_extension_hosted(id) {
+            let _ = svc.platform.notify_network_roam(id, &toml_text);
+            self.pending_reconnect_ids.update(|set| {
+                set.remove(&id);
+            });
+            return;
+        }
+        let is_sim = svc.engine.driver_kind().is_simulated();
         self.spawn_app(async move {
             let driver = svc.engine.driver();
             let cfg_clone = cfg.clone();
@@ -1096,7 +1443,9 @@ impl AppStore {
                     driver.start_instance(&cfg_clone, &toml_clone, None).await
                 })
                 .await;
-            timer(Duration::from_millis(500)).await;
+            if is_sim {
+                timer(Duration::from_millis(80)).await;
+            }
             match res {
                 Ok(Ok(())) => {
                     store.set_instance_state(
@@ -1143,6 +1492,7 @@ impl AppStore {
 
     /// Synchronous best-effort teardown invoked right before process exit (`on_quit_request`).
     pub fn disconnect_all_sync_best_effort(&self) {
+        let svc = self.svc();
         let active_ids: Vec<Uuid> = self
             .runtime_states
             .get_untracked()
@@ -1150,8 +1500,14 @@ impl AppStore {
             .filter(|(_, s)| s.is_active_or_transitioning())
             .map(|(id, _)| *id)
             .collect();
-        let driver = self.svc().engine.driver();
+        let driver = svc.engine.driver();
         for id in active_ids {
+            if self.is_extension_hosted(id) {
+                self.set_extension_hosted(id, false);
+                let gen_id = svc.single_tun.cancel_or_stop(id);
+                let _ = svc.platform.cancel_or_stop_vpn(id, gen_id);
+                continue;
+            }
             let drv = driver.clone();
             shared_tokio_runtime().block_on(async move {
                 let _ = tokio::time::timeout(Duration::from_millis(150), drv.stop_instance(id)).await;
@@ -1162,7 +1518,7 @@ impl AppStore {
     pub fn clear_orphan_recovery_fence(&self) {
         let _ = self.svc().platform.clear_orphan_fence();
         self.orphan_recovery.set(OrphanRecoveryStatus::Clean);
-        self.active_modal.set(ModalKind::None);
+        self.close_modal();
         self.show_toast("orphan-clear", ToastKind::Success, "已清理残留会话状态");
     }
 
@@ -1251,37 +1607,194 @@ impl AppStore {
                 }
             });
 
-            // 2. Subscribe to HarmonyOS / Mobile host events (`antiPeep`, `vpnReady` w/ `tunFd`,
-            //    `vpnError`, `qrScanResult`, and cross-platform `easytier.importConfig`).
+            // 2. Subscribe to HarmonyOS / Mobile host events (`antiPeep`, `vpnConnecting`,
+            //    `vpnReady`, `vpnTelemetry`, `vpnStopped`, `vpnError`, `qrScanResult`,
+            //    and cross-platform `easytier.importConfig`).
             if self.target_platform.is_harmonyos() {
                 let platform_ref = svc.platform.clone();
+                let platform_err_ref = svc.platform.clone();
+                let platform_stop_ref = svc.platform.clone();
+                let single_tun_connecting = svc.single_tun.clone();
+                let single_tun_ready = svc.single_tun.clone();
+                let single_tun_telem = svc.single_tun.clone();
+                let single_tun_stop = svc.single_tun.clone();
+                let single_tun_err = svc.single_tun.clone();
+
                 crate::platform::harmonyos::HarmonyOsBridge::attach_host_listeners(
                     crate::platform::harmonyos::HarmonyHostCallbacks {
                         on_anti_peep: Box::new(move |active| {
                             store.anti_peep_active.set(active);
                         }),
-                        on_vpn_ready: Box::new(move |maybe_id, maybe_gen, maybe_tun_fd| {
-                            let _ = platform_ref.clear_orphan_fence();
-                            store.orphan_recovery.set(OrphanRecoveryStatus::Clean);
-                            store.handle_host_vpn_ready(
-                                "HarmonyOS VpnExtensionAbility",
-                                maybe_id,
-                                maybe_gen,
-                                maybe_tun_fd,
-                            );
+                        on_vpn_connecting: Box::new(move |maybe_id, maybe_gen| {
+                            let target_id = maybe_id
+                                .or_else(|| single_tun_connecting.active_instance())
+                                .or_else(|| store.selected_id.get_untracked());
+                            if let Some(id) = target_id {
+                                if let Some(g) = maybe_gen
+                                    && !single_tun_connecting.is_current(g)
+                                {
+                                    return;
+                                }
+                                if matches!(
+                                    store.connection_state_untracked(id),
+                                    ConnectionState::Authorizing
+                                ) {
+                                    store.set_instance_state(id, ConnectionState::Connecting);
+                                }
+                            }
                         }),
-                        on_vpn_error: Box::new(move |maybe_id, message| {
-                            if let Some(id) = maybe_id {
-                                store.set_instance_state(
-                                    id,
-                                    ConnectionState::Error(StructuredError::new(
-                                        "OHOS_VPN_ERROR",
-                                        message.clone(),
-                                        format!("HarmonyOS VPN 异常：{message}"),
-                                    )),
+                        on_vpn_ready: Box::new(move |ev| {
+                            let _ = platform_ref.acknowledge_vpn_lifecycle_settled();
+                            store.orphan_recovery.set(OrphanRecoveryStatus::Clean);
+                            store.suppress_watchdog_self_vpn_flaps();
+                            let is_ext = ev.engine_mode.as_deref() == Some("extension-embedded")
+                                || ev.engine_mode.as_deref() != Some("ui-inprocess");
+                            if is_ext {
+                                let target_id = ev
+                                    .instance_id
+                                    .or_else(|| single_tun_ready.active_instance())
+                                    .or_else(|| store.selected_id.get_untracked());
+                                let Some(id) = target_id else {
+                                    return;
+                                };
+                                let cur_state = store.connection_state_untracked(id);
+                                if matches!(
+                                    cur_state,
+                                    ConnectionState::Disconnected | ConnectionState::Disconnecting
+                                ) {
+                                    return;
+                                }
+                                let gen_id = ev
+                                    .generation
+                                    .unwrap_or_else(|| single_tun_ready.current_generation());
+                                single_tun_ready.mark_connected(id, gen_id);
+                                store.set_extension_hosted(id, true);
+
+                                if let Some(info) = ev.telemetry {
+                                    let next_state = if info.state.is_connected() {
+                                        info.state.clone()
+                                    } else {
+                                        ConnectionState::Connected {
+                                            health: HealthState::Healthy,
+                                        }
+                                    };
+                                    store.set_instance_state(id, next_state);
+                                    store.ingest_instance_snapshot(id, info);
+                                } else {
+                                    store.set_instance_state(
+                                        id,
+                                        ConnectionState::Connected {
+                                            health: HealthState::Healthy,
+                                        },
+                                    );
+                                }
+                                store.push_app_log(
+                                    LogLevel::Info,
+                                    Some(id),
+                                    format!(
+                                        "HarmonyOS :vpn tunnel ready (mode={}, ip={})",
+                                        ev.engine_mode
+                                            .as_deref()
+                                            .unwrap_or("extension-embedded"),
+                                        ev.virtual_ipv4.as_deref().unwrap_or("pending-dhcp")
+                                    ),
+                                );
+                                store.sync_platform_live_status();
+                                if try_os().is_some() {
+                                    haptic(Haptic::Notification(HapticNotification::Success));
+                                }
+                            } else {
+                                store.handle_host_vpn_ready(
+                                    "HarmonyOS VpnExtensionAbility",
+                                    ev.instance_id,
+                                    ev.generation,
+                                    ev.tun_fd,
+                                    ev.telemetry,
                                 );
                             }
-                            store.push_app_log(LogLevel::Error, maybe_id, message);
+                        }),
+                        on_vpn_telemetry: Box::new(move |maybe_id, info| {
+                            let id = maybe_id.unwrap_or(info.instance_id);
+                            let cur = store.connection_state_untracked(id);
+                            if matches!(
+                                cur,
+                                ConnectionState::Disconnected | ConnectionState::Disconnecting
+                            ) {
+                                return;
+                            }
+                            store.set_extension_hosted(id, true);
+                            let gen_id = single_tun_telem.current_generation();
+                            single_tun_telem.mark_connected(id, gen_id);
+                            if cur.is_busy() {
+                                let initial = if info.state.is_connected() {
+                                    info.state.clone()
+                                } else {
+                                    ConnectionState::Connected {
+                                        health: HealthState::Healthy,
+                                    }
+                                };
+                                store.set_instance_state(id, initial);
+                            }
+                            store.ingest_instance_snapshot(id, info);
+                            store.sync_platform_live_status();
+                        }),
+                        on_vpn_stopped: Box::new(move |maybe_id| {
+                            let _ = platform_stop_ref.acknowledge_vpn_lifecycle_settled();
+                            store.orphan_recovery.set(OrphanRecoveryStatus::Clean);
+                            let target_id = maybe_id
+                                .or_else(|| single_tun_stop.active_instance())
+                                .or_else(|| store.selected_id.get_untracked());
+                            if let Some(id) = target_id {
+                                store.set_extension_hosted(id, false);
+                                let _ = single_tun_stop.cancel_or_stop(id);
+                                batch(|| {
+                                    store.set_instance_state(id, ConnectionState::Disconnected);
+                                    store.runtime_infos.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                    store.traffic_history.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                    store.pending_reconnect_ids.update(|set| {
+                                        set.remove(&id);
+                                    });
+                                });
+                                store.push_app_log(
+                                    LogLevel::Info,
+                                    Some(id),
+                                    "HarmonyOS :vpn extension stopped",
+                                );
+                            }
+                            store.sync_platform_live_status();
+                        }),
+                        on_vpn_error: Box::new(move |maybe_id, message| {
+                            let _ = platform_err_ref.acknowledge_vpn_lifecycle_settled();
+                            store.orphan_recovery.set(OrphanRecoveryStatus::Clean);
+                            let target_id = maybe_id
+                                .or_else(|| single_tun_err.active_instance())
+                                .or_else(|| store.selected_id.get_untracked());
+                            if let Some(id) = target_id {
+                                store.set_extension_hosted(id, false);
+                                let _ = single_tun_err.cancel_or_stop(id);
+                                batch(|| {
+                                    store.set_instance_state(
+                                        id,
+                                        ConnectionState::Error(StructuredError::new(
+                                            "OHOS_VPN_ERROR",
+                                            message.clone(),
+                                            format!("HarmonyOS VPN 异常：{message}"),
+                                        )),
+                                    );
+                                    store.runtime_infos.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                    store.traffic_history.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                });
+                            }
+                            store.push_app_log(LogLevel::Error, target_id, message);
+                            store.sync_platform_live_status();
                         }),
                         on_qr_scan_result: Box::new(move |payload| {
                             store.handle_incoming_text(payload);
@@ -1289,28 +1802,102 @@ impl AppStore {
                     },
                 );
             } else if !self.target_platform.is_desktop_shell() {
+                let single_tun_mob_telem = svc.single_tun.clone();
+                let single_tun_mob_stop = svc.single_tun.clone();
+                let single_tun_mob_err = svc.single_tun.clone();
                 crate::platform::mobile::attach_mobile_host_listeners(
                     crate::platform::mobile::MobileHostCallbacks {
-                        on_vpn_ready: Box::new(move |maybe_id, maybe_gen, maybe_tun_fd| {
-                            store.handle_host_vpn_ready(
-                                "Mobile VPN bridge",
-                                maybe_id,
-                                maybe_gen,
-                                maybe_tun_fd,
-                            );
+                        on_vpn_ready: Box::new(
+                            move |maybe_id, maybe_gen, maybe_tun_fd, maybe_telem| {
+                                store.handle_host_vpn_ready(
+                                    "Mobile VPN bridge",
+                                    maybe_id,
+                                    maybe_gen,
+                                    maybe_tun_fd,
+                                    maybe_telem,
+                                );
+                            },
+                        ),
+                        on_vpn_telemetry: Box::new(move |maybe_id, info| {
+                            let id = maybe_id.unwrap_or(info.instance_id);
+                            let cur = store.connection_state_untracked(id);
+                            if matches!(
+                                cur,
+                                ConnectionState::Disconnected | ConnectionState::Disconnecting
+                            ) {
+                                return;
+                            }
+                            if matches!(store.target_platform, TargetPlatform::Ios) {
+                                store.set_extension_hosted(id, true);
+                            }
+                            let gen_id = single_tun_mob_telem.current_generation();
+                            single_tun_mob_telem.mark_connected(id, gen_id);
+                            if cur.is_busy() {
+                                let initial = if info.state.is_connected() {
+                                    info.state.clone()
+                                } else {
+                                    ConnectionState::Connected {
+                                        health: HealthState::Healthy,
+                                    }
+                                };
+                                store.set_instance_state(id, initial);
+                            }
+                            store.ingest_instance_snapshot(id, info);
+                            store.sync_platform_live_status();
                         }),
-                        on_vpn_error: Box::new(move |maybe_id, message| {
-                            if let Some(id) = maybe_id {
-                                store.set_instance_state(
-                                    id,
-                                    ConnectionState::Error(StructuredError::new(
-                                        "MOBILE_VPN_ERROR",
-                                        message.clone(),
-                                        format!("系统 VPN 异常：{message}"),
-                                    )),
+                        on_vpn_stopped: Box::new(move |maybe_id| {
+                            let target_id = maybe_id
+                                .or_else(|| single_tun_mob_stop.active_instance())
+                                .or_else(|| store.selected_id.get_untracked());
+                            if let Some(id) = target_id {
+                                store.set_extension_hosted(id, false);
+                                let _ = single_tun_mob_stop.cancel_or_stop(id);
+                                batch(|| {
+                                    store.set_instance_state(id, ConnectionState::Disconnected);
+                                    store.runtime_infos.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                    store.traffic_history.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                    store.pending_reconnect_ids.update(|set| {
+                                        set.remove(&id);
+                                    });
+                                });
+                                store.push_app_log(
+                                    LogLevel::Info,
+                                    Some(id),
+                                    "Mobile VPN tunnel stopped",
                                 );
                             }
-                            store.push_app_log(LogLevel::Error, maybe_id, message);
+                            store.sync_platform_live_status();
+                        }),
+                        on_vpn_error: Box::new(move |maybe_id, message| {
+                            let target_id = maybe_id
+                                .or_else(|| single_tun_mob_err.active_instance())
+                                .or_else(|| store.selected_id.get_untracked());
+                            if let Some(id) = target_id {
+                                store.set_extension_hosted(id, false);
+                                let _ = single_tun_mob_err.cancel_or_stop(id);
+                                batch(|| {
+                                    store.set_instance_state(
+                                        id,
+                                        ConnectionState::Error(StructuredError::new(
+                                            "MOBILE_VPN_ERROR",
+                                            message.clone(),
+                                            format!("系统 VPN 异常：{message}"),
+                                        )),
+                                    );
+                                    store.runtime_infos.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                    store.traffic_history.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                });
+                            }
+                            store.push_app_log(LogLevel::Error, target_id, message);
+                            store.sync_platform_live_status();
                         }),
                         on_qr_scan_result: Box::new(move |payload| {
                             store.handle_incoming_text(payload);
@@ -1354,13 +1941,14 @@ impl AppStore {
             loop {
                 timer(Duration::from_secs(1)).await;
 
-                // Enforce HarmonyOS/iOS 15s first-use VPN authorization Pending-Promise deadline
+                // Enforce HarmonyOS/iOS 60s first-use VPN authorization Pending-Promise deadline
                 if let Some((auth_id, auth_gen)) = svc.single_tun.timed_out_auth_instance()
                     && matches!(
                         store.connection_state_untracked(auth_id),
                         ConnectionState::Authorizing
                     )
                 {
+                    store.set_extension_hosted(auth_id, false);
                     let next_gen = svc.single_tun.cancel_or_stop(auth_id);
                     let _ = svc.platform.cancel_or_stop_vpn(auth_id, next_gen);
                     store.set_instance_state(
@@ -1368,14 +1956,15 @@ impl AppStore {
                         ConnectionState::Error(StructuredError::new(
                             "VPN_AUTH_TIMEOUT",
                             format!("System VPN authorization timed out (gen {auth_gen})"),
-                            "系统 VPN 授权等待超过 15 秒，请重新点击连接并在系统弹窗中允许。",
+                            "系统 VPN 授权等待超过 60 秒，请重新点击连接并在系统弹窗中允许。",
                         )),
                     );
                     store.push_app_log(
                         LogLevel::Warn,
                         Some(auth_id),
-                        "VPN authorization Pending-Promise timed out after 15s",
+                        "VPN authorization Pending-Promise timed out after 60s",
                     );
+                    store.sync_platform_live_status();
                 }
 
                 let active_ids: Vec<Uuid> = store
@@ -1387,16 +1976,48 @@ impl AppStore {
                     .collect();
 
                 if !active_ids.is_empty() {
-                    let driver = svc.engine.driver();
-                    let ids_clone = active_ids.clone();
-                    if let Ok(Ok(map)) = shared_tokio_runtime()
-                        .spawn(async move { driver.collect_info(&ids_clone).await })
-                        .await
-                    {
-                        for (id, info) in map {
-                            store.ingest_instance_snapshot(id, info);
+                    let (ext_ids, local_ids): (Vec<Uuid>, Vec<Uuid>) = active_ids
+                        .into_iter()
+                        .partition(|id| store.is_extension_hosted(*id));
+
+                    if !local_ids.is_empty() {
+                        let driver = svc.engine.driver();
+                        if let Ok(Ok(map)) = shared_tokio_runtime()
+                            .spawn(async move { driver.collect_info(&local_ids).await })
+                            .await
+                        {
+                            for (id, info) in map {
+                                store.ingest_instance_snapshot(id, info);
+                            }
                         }
                     }
+
+                    // For out-of-process `:vpn` extension instances, telemetry arrives via 1Hz
+                    // `easytier.vpnTelemetry`; re-evaluate staleness if `:vpn` goes silent >5s.
+                    if !ext_ids.is_empty() {
+                        let current_infos = store.runtime_infos.get_untracked();
+                        for id in ext_ids {
+                            if let Some(mut existing) = current_infos.get(&id).cloned() {
+                                let was_stale = matches!(
+                                    existing.state,
+                                    ConnectionState::Connected {
+                                        health: HealthState::Stale { .. }
+                                    }
+                                );
+                                apply_stale_heartbeat_guard(&mut existing);
+                                let now_stale = matches!(
+                                    existing.state,
+                                    ConnectionState::Connected {
+                                        health: HealthState::Stale { .. }
+                                    }
+                                );
+                                if now_stale && !was_stale {
+                                    store.ingest_instance_snapshot(id, existing);
+                                }
+                            }
+                        }
+                    }
+
                     store.sync_platform_live_status();
                 }
 
@@ -1487,6 +2108,8 @@ impl AppStore {
             .clone()
             .unwrap_or_else(|| generate_toml(&cfg, false));
         let validation = cfg.validate(self.target_platform.os_hint());
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
+        let field_errs = validation_report_to_field_map(&validation, is_zh);
         batch(|| {
             self.selected_id.set(Some(id));
             self.editor_draft.set(Some(cfg));
@@ -1494,10 +2117,11 @@ impl AppStore {
             self.editor_toml_error.set(None);
             self.editor_dirty.set(false);
             self.editor_validation.set(validation);
+            self.editor_field_errors.set(field_errs);
             self.editor_tab.set(EditorTab::Basic);
             self.editor_open.set(true);
             self.hero_menu_open.set(false);
-            self.active_modal.set(ModalKind::None);
+            self.close_modal();
             if is_phone {
                 self.push_phone_route(PhoneRoute::Editor {
                     instance_id: id,
@@ -1523,12 +2147,15 @@ impl AppStore {
             generate_toml(&draft, false)
         };
         let validation = draft.validate(self.target_platform.os_hint());
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
+        let field_errs = validation_report_to_field_map(&validation, is_zh);
         batch(|| {
             self.editor_draft.set(Some(draft));
             self.editor_toml_text.set(toml_text);
             self.editor_toml_error.set(None);
             self.editor_dirty.set(true);
             self.editor_validation.set(validation);
+            self.editor_field_errors.set(field_errs);
         });
     }
 
@@ -1543,6 +2170,7 @@ impl AppStore {
         }
         self.editor_toml_text.set(raw_toml.clone());
         self.editor_dirty.set(true);
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
         match parse_toml(&raw_toml) {
             Ok((mut parsed, perm)) => {
                 if let Some(prev) = self.editor_draft.get_untracked() {
@@ -1553,22 +2181,38 @@ impl AppStore {
                 parsed.permission = perm;
                 parsed.raw_toml_source = Some(raw_toml);
                 let validation = parsed.validate(self.target_platform.os_hint());
+                let field_errs = validation_report_to_field_map(&validation, is_zh);
                 batch(|| {
                     self.editor_draft.set(Some(parsed));
                     self.editor_toml_error.set(None);
                     self.editor_validation.set(validation);
+                    self.editor_field_errors.set(field_errs);
                 });
             }
             Err(err) => {
-                self.editor_toml_error.set(Some(err.to_string()));
+                let err_str = err.to_string();
+                self.editor_toml_error.set(Some(err_str.clone()));
+                self.editor_field_errors.update(|m| {
+                    m.insert("toml".to_string(), err_str);
+                });
             }
         }
     }
 
     /// Requests saving the current editor draft (prompts if running, else saves directly).
     pub fn request_save_editor(&self) {
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
         if let Some(err) = self.editor_toml_error.get_untracked() {
-            self.show_toast("toml-err", ToastKind::Error, format!("TOML 语法错误：{err}"));
+            self.editor_field_errors.update(|m| {
+                m.insert("toml".to_string(), err.clone());
+            });
+            self.editor_tab.set(EditorTab::Toml);
+            let msg = if is_zh {
+                format!("请查看标红项：TOML 配置源码（{err}）")
+            } else {
+                format!("Please check highlighted field: TOML Source ({err})")
+            };
+            self.show_toast("toml-err", ToastKind::Warn, msg);
             return;
         }
         let Some(draft) = self.editor_draft.get_untracked() else {
@@ -1578,14 +2222,20 @@ impl AppStore {
             return;
         }
         let report = draft.validate(self.target_platform.os_hint());
+        let field_errs = validation_report_to_field_map(&report, is_zh);
         self.editor_validation.set(report.clone());
+        self.editor_field_errors.set(field_errs.clone());
         if !report.is_valid() {
-            let msg = report
-                .issues
-                .first()
-                .map(|i| i.message_zh.clone())
-                .unwrap_or_else(|| "配置存在无效项".to_string());
-            self.show_toast("save-invalid", ToastKind::Error, msg);
+            if let Some(first_tab) = first_editor_tab_for_errors(&field_errs) {
+                self.editor_tab.set(first_tab);
+            }
+            let labels = summarize_editor_error_labels(&field_errs, is_zh);
+            let msg = if is_zh {
+                format!("请查看标红项：{labels}")
+            } else {
+                format!("Please check highlighted fields: {labels}")
+            };
+            self.show_toast("save-invalid", ToastKind::Warn, msg);
             return;
         }
 
@@ -1617,8 +2267,9 @@ impl AppStore {
                 }
             });
             self.editor_dirty.set(false);
+            self.editor_field_errors.set(BTreeMap::new());
             self.editor_open.set(false);
-            self.active_modal.set(ModalKind::None);
+            self.close_modal();
             if matches!(self.phone_stack.get_untracked().last(), Some(PhoneRoute::Editor { .. })) {
                 self.phone_stack.set(vec![PhoneRoute::Root]);
             }
@@ -1629,10 +2280,25 @@ impl AppStore {
             }
         });
         self.persist_state();
-        self.show_toast("save-config", ToastKind::Success, self.t_untracked("toast.saved"));
+        if was_running && !reconnect_now {
+            let tip = if self.settings.get_untracked().language == Language::ZhCn {
+                "配置已保存，重新连接后生效"
+            } else {
+                "Configuration saved; reconnect to apply"
+            };
+            self.show_toast("pending-reconnect", ToastKind::Info, tip);
+        } else {
+            self.show_toast("save-config", ToastKind::Success, self.t_untracked("toast.saved"));
+        }
 
         if was_running && reconnect_now {
-            self.soft_reconnect(id);
+            if self.is_extension_hosted(id) || self.uses_out_of_process_vpn_extension(&draft) {
+                // Full stop + connect cycle ensures `:vpn` recreates `vpn-tun` with updated
+                // addresses/routes/TOML AND handles `enable_tun: true <-> false` mode switches!
+                self.perform_tunnel_switch(id, id);
+            } else {
+                self.soft_reconnect(id);
+            }
         }
     }
 
@@ -1649,8 +2315,9 @@ impl AppStore {
             self.editor_draft.set(None);
             self.editor_dirty.set(false);
             self.editor_toml_error.set(None);
+            self.editor_field_errors.set(BTreeMap::new());
             self.editor_open.set(false);
-            self.active_modal.set(ModalKind::None);
+            self.close_modal();
             if matches!(self.phone_stack.get_untracked().last(), Some(PhoneRoute::Editor { .. })) {
                 self.phone_stack.set(vec![PhoneRoute::Root]);
             }
@@ -1658,8 +2325,553 @@ impl AppStore {
     }
 
     // ------------------------------------------------------------------------
-    // Profile CRUD, 7-Way Import, 4-Way Share & WireGuard Portal
+    // Profile CRUD, 7-Way Import & Validated Forms (Official v2.7.2, Zero Snapshots)
     // ------------------------------------------------------------------------
+
+    /// Validated submission for `+ 新建 -> 新建网络` (`QuickCreate`).
+    /// Field keys: `"qc_name"`, `"qc_peer"`, `"qc_ipv4"`.
+    pub fn submit_quick_create(
+        &self,
+        network_name: &str,
+        network_secret: &str,
+        peer_uri: &str,
+        dhcp: bool,
+        static_ipv4: &str,
+        connect_now: bool,
+    ) -> Result<Uuid, Vec<(String, String)>> {
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
+        let mut errors = Vec::new();
+        let mut bad_labels = Vec::new();
+
+        let name_trimmed = network_name.trim();
+        if name_trimmed.is_empty() {
+            errors.push((
+                "qc_name".to_string(),
+                if is_zh {
+                    "请填写网络名称".to_string()
+                } else {
+                    "Please enter a network name".to_string()
+                },
+            ));
+            bad_labels.push(if is_zh {
+                "网络名称".to_string()
+            } else {
+                "Network Name".to_string()
+            });
+        }
+
+        let peer_trimmed = peer_uri.trim();
+        let mut parsed_peers = Vec::new();
+        if !peer_trimmed.is_empty() {
+            match validate_peer_uri_str(peer_trimmed, is_zh) {
+                Ok(u) => parsed_peers.push(easytier_gui_core::PeerConfig::new(u)),
+                Err(reason) => {
+                    errors.push(("qc_peer".to_string(), reason));
+                    bad_labels.push(if is_zh {
+                        "初始节点地址".to_string()
+                    } else {
+                        "Initial Peer URI".to_string()
+                    });
+                }
+            }
+        }
+
+        let ip_trimmed = static_ipv4.trim();
+        if !dhcp {
+            if ip_trimmed.is_empty() {
+                errors.push((
+                    "qc_ipv4".to_string(),
+                    if is_zh {
+                        "关闭 DHCP 时请填写静态虚拟 IPv4（如 10.126.126.10/24）".to_string()
+                    } else {
+                        "Enter a static IPv4 CIDR (e.g. 10.126.126.10/24) when DHCP is off"
+                            .to_string()
+                    },
+                ));
+                bad_labels.push(if is_zh {
+                    "静态虚拟 IPv4".to_string()
+                } else {
+                    "Static Virtual IPv4".to_string()
+                });
+            } else if easytier_gui_core::parse_ipv4_inet(ip_trimmed).is_err() {
+                errors.push((
+                    "qc_ipv4".to_string(),
+                    if is_zh {
+                        "请输入有效的 IPv4/掩码，例如 10.126.126.10/24".to_string()
+                    } else {
+                        "Invalid IPv4 CIDR (example: 10.126.126.10/24)".to_string()
+                    },
+                ));
+                bad_labels.push(if is_zh {
+                    "静态虚拟 IPv4".to_string()
+                } else {
+                    "Static Virtual IPv4".to_string()
+                });
+            }
+        }
+
+        if !errors.is_empty() {
+            self.record_modal_validation_failure(&errors, &bad_labels, is_zh);
+            return Err(errors);
+        }
+
+        let mut cfg = NetworkConfig::new_blank(name_trimmed);
+        cfg.instance_name = name_trimmed.to_string();
+        cfg.display_name = Some(name_trimmed.to_string());
+        cfg.network_name = name_trimmed.to_string();
+        cfg.network_secret = Some(network_secret.trim().to_string());
+        cfg.peers = parsed_peers;
+        if dhcp {
+            cfg.dhcp = easytier_gui_core::DhcpMode::Enabled;
+            cfg.ipv4 = None;
+        } else {
+            cfg.dhcp = easytier_gui_core::DhcpMode::Disabled;
+            cfg.ipv4 = Some(ip_trimmed.to_string());
+        }
+        Ok(self.create_profile(cfg, connect_now))
+    }
+
+    /// Validated submission for `+ 新建 -> 剪贴板/文件` (`Clipboard`).
+    /// Field key: `"clip_text"`.
+    pub fn submit_clipboard_import(
+        &self,
+        raw_text: &str,
+        connect_now: bool,
+    ) -> Result<(), Vec<(String, String)>> {
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            let errors = vec![(
+                "clip_text".to_string(),
+                if is_zh {
+                    "请粘贴 easytier:// 分享链接、CLI 命令或 TOML 配置文本".to_string()
+                } else {
+                    "Paste an easytier:// URI, CLI command, or TOML config".to_string()
+                },
+            )];
+            let labels = vec![if is_zh {
+                "导入内容".to_string()
+            } else {
+                "Import Text".to_string()
+            }];
+            self.record_modal_validation_failure(&errors, &labels, is_zh);
+            return Err(errors);
+        }
+        match self.parse_import_text(trimmed) {
+            Ok(payload) => {
+                if let Some(cfg) = payload.config {
+                    self.create_profile(cfg, connect_now || payload.auto_connect);
+                    Ok(())
+                } else if !payload.derp_uris.is_empty() {
+                    let mut cfg = NetworkConfig::new_blank("derp-imported");
+                    cfg.peers = payload
+                        .derp_uris
+                        .into_iter()
+                        .map(easytier_gui_core::PeerConfig::new)
+                        .collect();
+                    self.create_profile(cfg, connect_now || payload.auto_connect);
+                    Ok(())
+                } else {
+                    let errors = vec![(
+                        "clip_text".to_string(),
+                        if is_zh {
+                            "未识别到有效的网络配置内容".to_string()
+                        } else {
+                            "No valid network configuration recognized".to_string()
+                        },
+                    )];
+                    let labels = vec![if is_zh {
+                        "导入内容".to_string()
+                    } else {
+                        "Import Text".to_string()
+                    }];
+                    self.record_modal_validation_failure(&errors, &labels, is_zh);
+                    Err(errors)
+                }
+            }
+            Err(err) => {
+                if let Ok((cfg, _)) = parse_toml(trimmed) {
+                    self.create_profile(cfg, connect_now);
+                    Ok(())
+                } else {
+                    let errors = vec![(
+                        "clip_text".to_string(),
+                        if is_zh {
+                            format!("配置格式无法解析：{err}")
+                        } else {
+                            format!("Failed to parse config: {err}")
+                        },
+                    )];
+                    let labels = vec![if is_zh {
+                        "导入内容".to_string()
+                    } else {
+                        "Import Text".to_string()
+                    }];
+                    self.record_modal_validation_failure(&errors, &labels, is_zh);
+                    Err(errors)
+                }
+            }
+        }
+    }
+
+    /// Validated submission for `+ 新建 -> 临时凭证` (`TempCredential`).
+    /// Field keys: `"cred_name"`, `"cred_secret"`, `"cred_peer"`.
+    pub fn submit_temp_credential(
+        &self,
+        network_name: &str,
+        credential_secret: &str,
+        peer_uri: &str,
+        connect_now: bool,
+    ) -> Result<Uuid, Vec<(String, String)>> {
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
+        let mut errors = Vec::new();
+        let mut bad_labels = Vec::new();
+
+        let name_trimmed = network_name.trim();
+        if name_trimmed.is_empty() {
+            errors.push((
+                "cred_name".to_string(),
+                if is_zh {
+                    "请填写目标网络名称".to_string()
+                } else {
+                    "Please enter the target network name".to_string()
+                },
+            ));
+            bad_labels.push(if is_zh {
+                "网络名称".to_string()
+            } else {
+                "Network Name".to_string()
+            });
+        }
+
+        let sec_trimmed = credential_secret.trim();
+        if sec_trimmed.is_empty() {
+            errors.push((
+                "cred_secret".to_string(),
+                if is_zh {
+                    "请粘贴管理员签发的临时凭证私钥".to_string()
+                } else {
+                    "Please enter the issued temporary credential key".to_string()
+                },
+            ));
+            bad_labels.push(if is_zh {
+                "凭证密钥".to_string()
+            } else {
+                "Credential Key".to_string()
+            });
+        }
+
+        let peer_trimmed = peer_uri.trim();
+        let mut peer_uris = Vec::new();
+        if !peer_trimmed.is_empty() {
+            match validate_peer_uri_str(peer_trimmed, is_zh) {
+                Ok(u) => peer_uris.push(u),
+                Err(reason) => {
+                    errors.push(("cred_peer".to_string(), reason));
+                    bad_labels.push(if is_zh {
+                        "接入节点地址".to_string()
+                    } else {
+                        "Bootstrap Peer URI".to_string()
+                    });
+                }
+            }
+        }
+
+        if !errors.is_empty() {
+            self.record_modal_validation_failure(&errors, &bad_labels, is_zh);
+            return Err(errors);
+        }
+
+        let cfg = NetworkConfig::new_temp_credential(name_trimmed, sec_trimmed, peer_uris);
+        Ok(self.create_profile(cfg, connect_now))
+    }
+
+    /// Validated submission for `+ 新建 -> Web` (`ConfigServer`).
+    /// Field key: `"cfg_srv_url"`.
+    pub fn submit_config_server(&self, server_url: &str) -> Result<(), Vec<(String, String)>> {
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
+        let trimmed = server_url.trim();
+        let normalized = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else if !trimmed.is_empty() {
+            format!("udp://{trimmed}")
+        } else {
+            String::new()
+        };
+        let valid = !normalized.is_empty()
+            && url::Url::parse(&normalized)
+                .ok()
+                .is_some_and(|u| u.host_str().is_some_and(|h| !h.is_empty()));
+        if !valid {
+            let errors = vec![(
+                "cfg_srv_url".to_string(),
+                if is_zh {
+                    "请填写有效的控制台地址，例如 udp://x.x.x.x:22020/<用户名>"
+                        .to_string()
+                } else {
+                    "Enter a valid config server URL (e.g. udp://host:22020/user)".to_string()
+                },
+            )];
+            let labels = vec![if is_zh {
+                "Web 控制台地址".to_string()
+            } else {
+                "Config Server URL".to_string()
+            }];
+            self.record_modal_validation_failure(&errors, &labels, is_zh);
+            return Err(errors);
+        }
+        self.close_modal();
+        self.connect_config_server(trimmed.to_string());
+        Ok(())
+    }
+
+    /// Validated submission for `AddWgClient` modal.
+    /// Field keys: `"wg_name"`, `"wg_ip"`.
+    pub fn submit_add_wg_client(
+        &self,
+        instance_id: Uuid,
+        client_name: &str,
+        virtual_ip: &str,
+        groups_csv: &str,
+    ) -> Result<(), Vec<(String, String)>> {
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
+        let mut errors = Vec::new();
+        let mut bad_labels = Vec::new();
+
+        let name_trimmed = client_name.trim();
+        if name_trimmed.is_empty() {
+            errors.push((
+                "wg_name".to_string(),
+                if is_zh {
+                    "请填写客户端设备名称".to_string()
+                } else {
+                    "Please enter a client device name".to_string()
+                },
+            ));
+            bad_labels.push(if is_zh {
+                "客户端名称".to_string()
+            } else {
+                "Client Name".to_string()
+            });
+        } else if self
+            .profile_by_id_untracked(instance_id)
+            .is_some_and(|p| p.vpn_portal.clients.iter().any(|c| c.name == name_trimmed))
+        {
+            errors.push((
+                "wg_name".to_string(),
+                if is_zh {
+                    "该客户端名称已存在，请换用其他名称".to_string()
+                } else {
+                    "A client with this name already exists".to_string()
+                },
+            ));
+            bad_labels.push(if is_zh {
+                "客户端名称".to_string()
+            } else {
+                "Client Name".to_string()
+            });
+        }
+
+        let ip_trimmed = virtual_ip.trim();
+        if ip_trimmed.is_empty() || easytier_gui_core::parse_ipv4_inet(ip_trimmed).is_err() {
+            errors.push((
+                "wg_ip".to_string(),
+                if is_zh {
+                    "请填写有效的客户端虚拟 IPv4（如 10.126.126.105/24）".to_string()
+                } else {
+                    "Enter a valid client virtual IPv4 CIDR (e.g. 10.126.126.105/24)".to_string()
+                },
+            ));
+            bad_labels.push(if is_zh {
+                "分配虚拟 IP".to_string()
+            } else {
+                "Virtual IPv4".to_string()
+            });
+        }
+
+        if !errors.is_empty() {
+            self.record_modal_validation_failure(&errors, &bad_labels, is_zh);
+            return Err(errors);
+        }
+
+        let groups = groups_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        self.add_wg_client(
+            instance_id,
+            VpnPortalClientConfig {
+                name: name_trimmed.to_string(),
+                virtual_ip: ip_trimmed.to_string(),
+                groups,
+            },
+        );
+        Ok(())
+    }
+
+    /// Validated submission for `ServiceInstall` modal.
+    /// Field keys: `"svc_cfg_dir"`, `"svc_rpc"`, `"svc_log_dir"`.
+    pub fn submit_service_install(
+        &self,
+        config_dir: &str,
+        rpc_portal: &str,
+        log_dir: &str,
+    ) -> Result<(), Vec<(String, String)>> {
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
+        let mut errors = Vec::new();
+        let mut bad_labels = Vec::new();
+
+        if config_dir.trim().is_empty() {
+            errors.push((
+                "svc_cfg_dir".to_string(),
+                if is_zh {
+                    "请填写服务配置目录路径".to_string()
+                } else {
+                    "Please enter a service config directory".to_string()
+                },
+            ));
+            bad_labels.push(if is_zh {
+                "配置目录".to_string()
+            } else {
+                "Config Directory".to_string()
+            });
+        }
+        if rpc_portal.trim().is_empty() || !rpc_portal.contains(':') {
+            errors.push((
+                "svc_rpc".to_string(),
+                if is_zh {
+                    "请填写有效的 RPC 监听地址（如 127.0.0.1:15888）".to_string()
+                } else {
+                    "Enter a valid host:port (e.g. 127.0.0.1:15888)".to_string()
+                },
+            ));
+            bad_labels.push("RPC Portal".to_string());
+        }
+        if log_dir.trim().is_empty() {
+            errors.push((
+                "svc_log_dir".to_string(),
+                if is_zh {
+                    "请填写服务日志目录路径".to_string()
+                } else {
+                    "Please enter a service log directory".to_string()
+                },
+            ));
+            bad_labels.push(if is_zh {
+                "日志目录".to_string()
+            } else {
+                "Log Directory".to_string()
+            });
+        }
+
+        if !errors.is_empty() {
+            self.record_modal_validation_failure(&errors, &bad_labels, is_zh);
+            return Err(errors);
+        }
+
+        self.close_modal();
+        self.run_service_op(ServiceOp::Install {
+            config_dir: config_dir.trim().to_string(),
+            rpc_portal: rpc_portal.trim().to_string(),
+            log_dir: log_dir.trim().to_string(),
+        });
+        Ok(())
+    }
+
+    /// Validated submission for `RenameProfile` modal.
+    /// Field key: `"rename_input"`.
+    pub fn submit_rename_profile(
+        &self,
+        id: Uuid,
+        new_name: &str,
+    ) -> Result<(), Vec<(String, String)>> {
+        let is_zh = self.settings.get_untracked().language == Language::ZhCn;
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            let errors = vec![(
+                "rename_input".to_string(),
+                if is_zh {
+                    "显示名称不能为空".to_string()
+                } else {
+                    "Display name cannot be empty".to_string()
+                },
+            )];
+            let labels = vec![if is_zh {
+                "显示名称".to_string()
+            } else {
+                "Display Name".to_string()
+            }];
+            self.record_modal_validation_failure(&errors, &labels, is_zh);
+            return Err(errors);
+        }
+        self.rename_profile(id, trimmed.to_string());
+        Ok(())
+    }
+
+    pub fn modal_field_error(&self, field: &str) -> Option<String> {
+        self.modal_field_errors.with(|m| m.get(field).cloned())
+    }
+
+    pub fn clear_modal_field_error(&self, field: &str) {
+        if self.modal_field_errors.with_untracked(|m| m.contains_key(field)) {
+            self.modal_field_errors.update(|m| {
+                m.remove(field);
+            });
+        }
+    }
+
+    pub fn clear_all_modal_field_errors(&self) {
+        if !self.modal_field_errors.with_untracked(|m| m.is_empty()) {
+            self.modal_field_errors.set(BTreeMap::new());
+        }
+    }
+
+    pub fn editor_field_error(&self, field: &str) -> Option<String> {
+        self.editor_field_errors.with(|m| m.get(field).cloned())
+    }
+
+    pub fn clear_editor_field_error(&self, field: &str) {
+        if self.editor_field_errors.with_untracked(|m| m.contains_key(field)) {
+            self.editor_field_errors.update(|m| {
+                m.remove(field);
+            });
+        }
+    }
+
+    pub fn editor_tab_has_errors(&self, tab: EditorTab) -> bool {
+        self.editor_field_errors
+            .with(|m| m.keys().any(|k| map_editor_field_to_tab(k) == tab))
+    }
+
+    pub fn first_invalid_editor_tab(&self) -> Option<EditorTab> {
+        self.editor_field_errors
+            .with_untracked(first_editor_tab_for_errors)
+    }
+
+    fn record_modal_validation_failure(
+        &self,
+        errors: &[(String, String)],
+        bad_labels: &[String],
+        is_zh: bool,
+    ) {
+        let mut map = BTreeMap::new();
+        for (k, v) in errors {
+            map.insert(k.clone(), v.clone());
+        }
+        self.modal_field_errors.set(map);
+        let joined = if is_zh {
+            bad_labels.join("、")
+        } else {
+            bad_labels.join(", ")
+        };
+        let tip = if is_zh {
+            format!("请查看标红项：{joined}")
+        } else {
+            format!("Please check highlighted fields: {joined}")
+        };
+        self.show_toast("form-validation", ToastKind::Warn, tip);
+    }
 
     pub fn create_profile(&self, mut cfg: NetworkConfig, connect_now: bool) -> Uuid {
         if self.platform_caps.low_memory_ext_budget_mb.is_some()
@@ -1726,7 +2938,7 @@ impl AppStore {
                 map.entry(id).or_insert(ConnectionState::Disconnected);
             });
             self.selected_id.set(Some(id));
-            self.active_modal.set(ModalKind::None);
+            self.close_modal();
             self.active_tab.set(NavTab::Networks);
             if connect_now {
                 self.editor_open.set(false);
@@ -1736,13 +2948,24 @@ impl AppStore {
         self.persist_state();
         self.show_toast("profile-created", ToastKind::Success, self.t_untracked("toast.saved"));
         if connect_now {
-            self.connect_network(id);
+            if self.platform_caps.is_single_tunnel()
+                && let Some(from_id) = self
+                    .runtime_states
+                    .get_untracked()
+                    .iter()
+                    .find(|(oid, st)| **oid != id && st.is_active_or_transitioning())
+                    .map(|(oid, _)| *oid)
+            {
+                self.perform_tunnel_switch(from_id, id);
+            } else {
+                self.connect_network(id);
+            }
         }
         id
     }
 
     pub fn duplicate_profile(&self, id: Uuid) -> Option<Uuid> {
-        let src = self.profile_by_id(id)?;
+        let src = self.profile_by_id_untracked(id)?;
         let suffix = match self.settings.get_untracked().language {
             Language::ZhCn => " (副本)",
             Language::EnUs => " (Copy)",
@@ -1770,7 +2993,7 @@ impl AppStore {
 
     pub fn delete_profile(&self, id: Uuid) {
         let deleted_name = self
-            .profile_by_id(id)
+            .profile_by_id_untracked(id)
             .map(|p| p.label().to_string())
             .unwrap_or_default();
         if self.connection_state_untracked(id).is_active_or_transitioning() {
@@ -1818,7 +3041,7 @@ impl AppStore {
                 self.phone_stack.set(vec![PhoneRoute::Root]);
                 self.active_tab.set(NavTab::Networks);
             }
-            self.active_modal.set(ModalKind::None);
+            self.close_modal();
             self.hero_menu_open.set(false);
         });
         self.persist_state();
@@ -1884,7 +3107,7 @@ impl AppStore {
                     }
                 });
             }
-            self.active_modal.set(ModalKind::None);
+            self.close_modal();
             self.persist_state();
             self.show_toast(
                 "profile-renamed",
@@ -1894,10 +3117,15 @@ impl AppStore {
         }
     }
 
-    /// Proactively sniffs clipboard text when `profiles` is empty so First-Launch Empty State
-    /// can offer 1-click import (`empty.clipboard.detected`) without stealing focus.
+    /// Proactively sniffs clipboard text when `profiles` is empty on desktop operating systems
+    /// (`macOS` / `Windows` / `Linux`) so First-Launch Empty State can offer 1-click import
+    /// (`empty.clipboard.detected`) without stealing focus.
+    ///
+    /// Skipped on HarmonyOS (including 2-in-1), iOS, and Android where unprompted clipboard reads
+    /// trigger an intrusive OS paste-consent modal/toast on cold launch; explicit user taps on
+    /// `从剪贴板粘贴` remain unaffected.
     pub fn sniff_clipboard_for_empty_state(&self) {
-        if try_os().is_none() {
+        if try_os().is_none() || !self.target_platform.is_desktop_os() {
             return;
         }
         let store = *self;
@@ -1936,7 +3164,7 @@ impl AppStore {
     /// Android, and HarmonyOS.
     pub fn handle_incoming_url(&self, url: String) {
         let trimmed = url.trim();
-        if trimmed.is_empty() {
+        if self.should_dedup_incoming_import(trimmed) {
             return;
         }
         match self.parse_import_text(trimmed) {
@@ -1957,6 +3185,17 @@ impl AppStore {
                 self.show_toast("deep-link-err", ToastKind::Warn, format!("无法解析导入链接：{err}"));
             }
         }
+    }
+
+    /// Exports a portable JSON backup archive of current settings and all profiles using the
+    /// store's active `ProfileStorage`.
+    pub fn export_backup_json(&self) -> Result<String, String> {
+        let settings = self.settings.get_untracked();
+        let profiles = self.profiles.get_untracked();
+        self.svc()
+            .storage
+            .export_backup_json(&settings, &profiles)
+            .map_err(|e| e.to_string())
     }
 
     /// Handles an external `.toml` profile or `.json` backup opened with the app (`next_open_files`).
@@ -1988,7 +3227,7 @@ impl AppStore {
     /// immediate connection (`force_connect || payload.auto_connect`).
     pub fn import_and_maybe_connect_text(&self, text: String, force_connect: bool) {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if self.should_dedup_incoming_import(trimmed) {
             return;
         }
         match self.parse_import_text(trimmed) {
@@ -2018,22 +3257,54 @@ impl AppStore {
     }
 
     /// Handles `easytier.vpnReady` host callbacks (HarmonyOS `VpnExtensionAbility`, Android
-    /// `VpnService`, iOS `NEPacketTunnelProvider`), injecting `tun_fd` directly into the running
-    /// in-process `EmbeddedEasyTierDriver` when provided.
+    /// `VpnService`, iOS `NEPacketTunnelProvider`), marking the tunnel connected, ingesting any
+    /// initial extension telemetry, and injecting `tun_fd` directly into the running in-process
+    /// `EmbeddedEasyTierDriver` when provided.
     fn handle_host_vpn_ready(
         &self,
         source_label: &str,
         maybe_id: Option<Uuid>,
         maybe_gen: Option<u64>,
         maybe_tun_fd: Option<i32>,
+        maybe_telemetry: Option<RunningInstanceInfo>,
     ) {
         let svc = self.svc();
+        self.suppress_watchdog_self_vpn_flaps();
         let target_id = maybe_id
             .or_else(|| svc.single_tun.active_instance())
             .or_else(|| self.selected_id.get_untracked());
         if let Some(id) = target_id {
+            let cur_state = self.connection_state_untracked(id);
+            if matches!(
+                cur_state,
+                ConnectionState::Disconnected | ConnectionState::Disconnecting
+            ) {
+                return;
+            }
             let gen_id = maybe_gen.unwrap_or_else(|| svc.single_tun.current_generation());
             svc.single_tun.mark_connected(id, gen_id);
+            if matches!(self.target_platform, TargetPlatform::Ios) && maybe_tun_fd.is_none() {
+                self.set_extension_hosted(id, true);
+            }
+            if let Some(info) = maybe_telemetry {
+                let next_state = if info.state.is_connected() {
+                    info.state.clone()
+                } else {
+                    ConnectionState::Connected {
+                        health: HealthState::Healthy,
+                    }
+                };
+                self.set_instance_state(id, next_state);
+                self.ingest_instance_snapshot(id, info);
+            } else {
+                self.set_instance_state(
+                    id,
+                    ConnectionState::Connected {
+                        health: HealthState::Healthy,
+                    },
+                );
+            }
+            self.sync_platform_live_status();
         }
         if let (Some(id), Some(tun_fd)) = (target_id, maybe_tun_fd.filter(|&fd| fd > 0)) {
             let store = *self;
@@ -2225,11 +3496,26 @@ impl AppStore {
         }
     }
 
+    fn sync_probe_busy(&self) {
+        let busy = self.tcp_probe_loading.get_untracked()
+            || self.http_probe_loading.get_untracked()
+            || self.dns_probe_loading.get_untracked()
+            || self.stun_probe_loading.get_untracked()
+            || self.public_ip_loading.get_untracked();
+        self.probe_busy.set(busy);
+    }
+
     /// Queries the device's public external IP via RFC 5389 STUN (with HTTP echo fallback)
     /// for `etohos`-parity Diagnostics Network Tools.
     pub fn query_my_public_ip(&self) {
+        if self.public_ip_loading.get_untracked() {
+            return;
+        }
         let store = *self;
-        self.probe_busy.set(true);
+        batch(|| {
+            self.public_ip_loading.set(true);
+            self.probe_busy.set(true);
+        });
         self.spawn_app(async move {
             let result = shared_tokio_runtime()
                 .spawn(async move {
@@ -2274,7 +3560,8 @@ impl AppStore {
                 .ok();
             batch(|| {
                 store.my_public_ip_result.set(result);
-                store.probe_busy.set(false);
+                store.public_ip_loading.set(false);
+                store.sync_probe_busy();
             });
         });
     }
@@ -2299,7 +3586,7 @@ impl AppStore {
     }
 
     pub fn enable_vpn_portal(&self, id: Uuid) {
-        let Some(mut cfg) = self.profile_by_id(id) else {
+        let Some(mut cfg) = self.profile_by_id_untracked(id) else {
             return;
         };
         cfg.vpn_portal.enabled = true;
@@ -2340,7 +3627,7 @@ impl AppStore {
     }
 
     pub fn add_wg_client(&self, id: Uuid, client: VpnPortalClientConfig) {
-        let Some(mut cfg) = self.profile_by_id(id) else {
+        let Some(mut cfg) = self.profile_by_id_untracked(id) else {
             return;
         };
         if cfg.vpn_portal.clients.len() >= easytier_gui_core::MAX_VPN_PORTAL_CLIENTS {
@@ -2359,7 +3646,7 @@ impl AppStore {
             }
         });
         self.persist_state();
-        self.active_modal.set(ModalKind::None);
+        self.close_modal();
 
         let store = *self;
         let driver = self.svc().engine.driver();
@@ -2382,7 +3669,7 @@ impl AppStore {
     }
 
     pub fn remove_wg_client(&self, id: Uuid, client_name: String) {
-        let Some(mut cfg) = self.profile_by_id(id) else {
+        let Some(mut cfg) = self.profile_by_id_untracked(id) else {
             return;
         };
         let removed = cfg
@@ -2422,8 +3709,14 @@ impl AppStore {
     // ------------------------------------------------------------------------
 
     pub fn run_tcp_probe(&self, host: String, port: u16) {
+        if self.tcp_probe_loading.get_untracked() {
+            return;
+        }
         let store = *self;
-        self.probe_busy.set(true);
+        batch(|| {
+            self.tcp_probe_loading.set(true);
+            self.probe_busy.set(true);
+        });
         self.spawn_app(async move {
             let res = shared_tokio_runtime()
                 .spawn(async move { probe_tcp(&host, port, 4000).await })
@@ -2431,14 +3724,21 @@ impl AppStore {
                 .ok();
             batch(|| {
                 store.probe_tcp_result.set(res);
-                store.probe_busy.set(false);
+                store.tcp_probe_loading.set(false);
+                store.sync_probe_busy();
             });
         });
     }
 
     pub fn run_http_probe(&self, url: String) {
+        if self.http_probe_loading.get_untracked() {
+            return;
+        }
         let store = *self;
-        self.probe_busy.set(true);
+        batch(|| {
+            self.http_probe_loading.set(true);
+            self.probe_busy.set(true);
+        });
         self.spawn_app(async move {
             let res = shared_tokio_runtime()
                 .spawn(async move { probe_http(&url, 5000).await })
@@ -2446,14 +3746,21 @@ impl AppStore {
                 .ok();
             batch(|| {
                 store.probe_http_result.set(res);
-                store.probe_busy.set(false);
+                store.http_probe_loading.set(false);
+                store.sync_probe_busy();
             });
         });
     }
 
     pub fn run_dns_probe(&self, query: String) {
+        if self.dns_probe_loading.get_untracked() {
+            return;
+        }
         let store = *self;
-        self.probe_busy.set(true);
+        batch(|| {
+            self.dns_probe_loading.set(true);
+            self.probe_busy.set(true);
+        });
         self.spawn_app(async move {
             let res = shared_tokio_runtime()
                 .spawn(async move { probe_dns(&query, 4000).await })
@@ -2461,14 +3768,21 @@ impl AppStore {
                 .ok();
             batch(|| {
                 store.probe_dns_result.set(res);
-                store.probe_busy.set(false);
+                store.dns_probe_loading.set(false);
+                store.sync_probe_busy();
             });
         });
     }
 
     pub fn run_stun_probe(&self, server: String) {
+        if self.stun_probe_loading.get_untracked() {
+            return;
+        }
         let store = *self;
-        self.probe_busy.set(true);
+        batch(|| {
+            self.stun_probe_loading.set(true);
+            self.probe_busy.set(true);
+        });
         self.spawn_app(async move {
             let res = shared_tokio_runtime()
                 .spawn(async move { probe_stun_udp(&server, 4000).await })
@@ -2476,7 +3790,8 @@ impl AppStore {
                 .ok();
             batch(|| {
                 store.probe_stun_result.set(res);
-                store.probe_busy.set(false);
+                store.stun_probe_loading.set(false);
+                store.sync_probe_busy();
             });
         });
     }
@@ -2520,15 +3835,15 @@ impl AppStore {
             .unwrap_or_default()
     }
 
-    /// Opens Diagnostics -> Live Logs pre-filtered to `instance_id` and `ERROR`/`WARN`.
+    /// Opens `Settings -> Logs & Diagnostics` pre-filtered to `instance_id` and `ERROR`/`WARN`.
     pub fn jump_to_error_logs(&self, instance_id: Option<Uuid>) {
         batch(|| {
-            self.active_tab.set(NavTab::Diagnostics);
             self.diag_sub_tab.set(DiagnosticsSubTab::Logs);
             self.log_instance_filter.set(instance_id);
             self.log_levels.set(vec![LogLevel::Error, LogLevel::Warn]);
-            self.phone_stack.set(vec![PhoneRoute::Root]);
         });
+        let form = crate::ui::theme::detect_device_form();
+        self.open_logs_settings(form.is_desktop(), form.is_phone());
     }
 
     // ------------------------------------------------------------------------
@@ -2575,30 +3890,44 @@ impl AppStore {
     }
 
     pub fn run_service_op(&self, op: ServiceOp) {
+        if self.service_op_loading.get_untracked() {
+            return;
+        }
         let store = *self;
         let driver = self.svc().engine.driver();
+        self.service_op_loading.set(true);
         self.spawn_app(async move {
-            if let Ok(Ok(status)) = shared_tokio_runtime()
+            let outcome = shared_tokio_runtime()
                 .spawn(async move { driver.service_control(op).await })
-                .await
-            {
-                store.service_status.set(status);
-            }
+                .await;
+            batch(|| {
+                if let Ok(Ok(status)) = outcome {
+                    store.service_status.set(status);
+                }
+                store.service_op_loading.set(false);
+            });
         });
     }
 
     pub fn connect_config_server(&self, url: String) {
+        if self.config_server_loading.get_untracked() {
+            return;
+        }
         let store = *self;
         self.update_settings(|s| s.config_server_url = url.clone());
         let driver = self.svc().engine.driver();
+        self.config_server_loading.set(true);
         self.spawn_app(async move {
             let opt = (!url.trim().is_empty()).then_some(url);
-            if let Ok(Ok(connected)) = shared_tokio_runtime()
+            let outcome = shared_tokio_runtime()
                 .spawn(async move { driver.configure_web_client(opt.as_deref()).await })
-                .await
-            {
-                store.web_client_connected.set(connected);
-            }
+                .await;
+            batch(|| {
+                if let Ok(Ok(connected)) = outcome {
+                    store.web_client_connected.set(connected);
+                }
+                store.config_server_loading.set(false);
+            });
         });
     }
 
@@ -2719,19 +4048,52 @@ impl AppStore {
         });
     }
 
+    /// Deterministic modal/sheet dismissal: clears `active_modal`, wipes `modal_field_errors`,
+    /// and bumps `modal_session_gen` so every modal form input resets cleanly on Cancel/Submit.
+    pub fn close_modal(&self) {
+        batch(|| {
+            self.active_modal.set(ModalKind::None);
+            self.modal_field_errors.set(BTreeMap::new());
+            self.modal_session_gen.update(|g| *g = g.wrapping_add(1));
+        });
+    }
+
+    /// Opens an arbitrary [`ModalKind`] with a fresh `modal_session_gen` and cleared field errors.
+    pub fn open_modal(&self, kind: ModalKind) {
+        batch(|| {
+            self.hero_menu_open.set(false);
+            self.modal_field_errors.set(BTreeMap::new());
+            self.modal_session_gen.update(|g| *g = g.wrapping_add(1));
+            self.active_modal.set(kind);
+        });
+    }
+
     pub fn open_new_import_modal(&self) {
-        self.open_new_import_tab(NewImportTab::Blank);
+        self.open_modal(ModalKind::NewImport {
+            tab: ImportTab::QuickCreate,
+        });
     }
 
     /// Opens New / Import modal/sheet directly on the requested Quick-Start tab (`Flow A`).
+    /// Bumps `modal_session_gen` when opening from closed; preserves draft inputs when switching
+    /// sub-tabs inside an already-open `NewImport` modal while clearing stale field errors.
     pub fn open_new_import_tab(&self, tab: NewImportTab) {
-        self.hero_menu_open.set(false);
-        self.active_modal.set(ModalKind::NewImport { tab: tab.into() });
+        let already_new_import = matches!(
+            self.active_modal.get_untracked(),
+            ModalKind::NewImport { .. }
+        );
+        batch(|| {
+            self.hero_menu_open.set(false);
+            self.modal_field_errors.set(BTreeMap::new());
+            if !already_new_import {
+                self.modal_session_gen.update(|g| *g = g.wrapping_add(1));
+            }
+            self.active_modal.set(ModalKind::NewImport { tab: tab.into() });
+        });
     }
 
     pub fn open_share_modal(&self, instance_id: Uuid) {
-        self.hero_menu_open.set(false);
-        self.active_modal.set(ModalKind::Share {
+        self.open_modal(ModalKind::Share {
             instance_id,
             tab: ShareTab::Qr,
             options: ShareOptions::default(),
@@ -2879,6 +4241,166 @@ fn save_service_dirs(storage: &ProfileStorage, config_dir: &str, log_dir: &str) 
     }
 }
 
+fn validate_peer_uri_str(raw: &str, is_zh: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(if is_zh {
+            "请填写节点地址，例如 tcp://x.x.x.x:11010".to_string()
+        } else {
+            "Please enter a peer URI (e.g. tcp://x.x.x.x:11010)".to_string()
+        });
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        if is_zh {
+            "节点地址格式有误，需包含协议与端口（如 tcp://x.x.x.x:11010）".to_string()
+        } else {
+            "Invalid peer URI format (expected e.g. tcp://host:11010)".to_string()
+        }
+    })?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(
+        scheme.as_str(),
+        "tcp" | "udp" | "ws" | "wss" | "wg" | "quic" | "ring" | "faketcp"
+    ) {
+        return Err(if is_zh {
+            format!("不支持的协议“{scheme}://”，请使用 tcp/udp/ws/wss/wg/quic")
+        } else {
+            format!("Unsupported scheme '{scheme}://' (use tcp/udp/ws/wss/wg/quic)")
+        });
+    }
+    if scheme != "ring" {
+        if parsed.host_str().map(str::trim).unwrap_or("").is_empty() {
+            return Err(if is_zh {
+                "节点地址缺少主机名或 IP".to_string()
+            } else {
+                "Peer URI is missing hostname or IP".to_string()
+            });
+        }
+        if parsed.port().is_none() && !matches!(scheme.as_str(), "ws" | "wss") {
+            return Err(if is_zh {
+                "节点地址缺少端口号（例如 :11010）".to_string()
+            } else {
+                "Peer URI is missing a port (e.g. :11010)".to_string()
+            });
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validation_report_to_field_map(
+    report: &ValidationReport,
+    is_zh: bool,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for issue in &report.issues {
+        if issue.severity == easytier_gui_core::ValidationSeverity::Error {
+            let msg = if is_zh {
+                issue.message_zh.clone()
+            } else {
+                issue.message_en.clone()
+            };
+            map.entry(issue.field.clone()).or_insert(msg);
+        }
+    }
+    map
+}
+
+fn map_editor_field_to_tab(field: &str) -> EditorTab {
+    if field == "toml" {
+        EditorTab::Toml
+    } else if field.starts_with("proxy_networks")
+        || field.starts_with("routes")
+        || field.starts_with("exit_nodes")
+        || field.starts_with("dns")
+    {
+        EditorTab::Routing
+    } else if field.starts_with("listeners")
+        || field.starts_with("mapped_listeners")
+        || field.starts_with("flags")
+        || field.starts_with("stun")
+    {
+        EditorTab::Transport
+    } else if field.starts_with("port_forwards")
+        || field.starts_with("socks5_proxy")
+        || field.starts_with("vpn_portal")
+        || field.starts_with("acl")
+    {
+        EditorTab::ForwardsAcl
+    } else {
+        EditorTab::Basic
+    }
+}
+
+fn first_editor_tab_for_errors(errors: &BTreeMap<String, String>) -> Option<EditorTab> {
+    let order = [
+        EditorTab::Basic,
+        EditorTab::Routing,
+        EditorTab::Transport,
+        EditorTab::ForwardsAcl,
+        EditorTab::Toml,
+    ];
+    order
+        .into_iter()
+        .find(|&tab| errors.keys().any(|k| map_editor_field_to_tab(k) == tab))
+}
+
+fn humanize_editor_field_label(field: &str, is_zh: bool) -> &'static str {
+    if field == "network_name" {
+        if is_zh { "网络名称" } else { "Network Name" }
+    } else if field == "ipv4" || field == "dhcp_ipv4_cidr" {
+        if is_zh { "静态虚拟 IPv4" } else { "Virtual IPv4" }
+    } else if field == "ipv6" || field == "dhcp_ipv6_cidr" {
+        if is_zh { "虚拟 IPv6" } else { "Virtual IPv6" }
+    } else if field == "hostname" {
+        if is_zh { "本机主机名" } else { "Hostname" }
+    } else if field.starts_with("secure_mode") {
+        if is_zh { "凭证密钥" } else { "Credential Key" }
+    } else if field.starts_with("peers") {
+        if is_zh { "初始节点地址" } else { "Bootstrap Peers" }
+    } else if field.starts_with("proxy_networks") {
+        if is_zh { "子网代理 CIDR" } else { "Subnet Proxy" }
+    } else if field.starts_with("routes") {
+        if is_zh { "手动路由 CIDR" } else { "Manual Routes" }
+    } else if field.starts_with("exit_nodes") {
+        if is_zh { "出口节点" } else { "Exit Nodes" }
+    } else if field.starts_with("dns") {
+        "Magic DNS"
+    } else if field.starts_with("listeners") {
+        if is_zh { "监听地址" } else { "Listeners" }
+    } else if field.starts_with("flags") {
+        if is_zh { "传输与协议参数" } else { "Transport Flags" }
+    } else if field.starts_with("port_forwards") {
+        if is_zh { "端口转发" } else { "Port Forwards" }
+    } else if field.starts_with("socks5_proxy") {
+        "SOCKS5"
+    } else if field.starts_with("vpn_portal") {
+        if is_zh { "WireGuard 入口" } else { "WireGuard Portal" }
+    } else if field.starts_with("acl") {
+        "ACL"
+    } else if field == "toml" {
+        "TOML"
+    } else if is_zh {
+        "配置项"
+    } else {
+        "Config Field"
+    }
+}
+
+fn summarize_editor_error_labels(errors: &BTreeMap<String, String>, is_zh: bool) -> String {
+    let mut labels: Vec<&'static str> = Vec::new();
+    for key in errors.keys() {
+        let lbl = humanize_editor_field_label(key, is_zh);
+        if !labels.contains(&lbl) {
+            labels.push(lbl);
+        }
+    }
+    if is_zh {
+        labels.join("、")
+    } else {
+        labels.join(", ")
+    }
+}
+
 fn parse_peer_host_port(uri: &str) -> Option<(String, String, u16)> {
     let trimmed = uri.trim();
     if let Ok(parsed) = url::Url::parse(trimmed) {
@@ -2894,4 +4416,135 @@ fn parse_peer_host_port(uri: &str) -> Option<(String, String, u16)> {
         return Some((scheme, host, port));
     }
     None
+}
+
+fn platform_uses_out_of_process_vpn_extension(
+    platform: TargetPlatform,
+    enable_tun: bool,
+    is_simulated: bool,
+) -> bool {
+    (platform.is_harmonyos() || matches!(platform, TargetPlatform::Ios))
+        && enable_tun
+        && !is_simulated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_fake_demo_purge_removes_seeded_demos_and_preserves_user_profiles() {
+        let tmp = std::env::temp_dir().join(format!("et-demo-purge-{}", Uuid::new_v4()));
+        let storage = ProfileStorage::new(&tmp);
+        let mut demos = ProfileStorage::seed_sample_profiles();
+        assert_eq!(demos.len(), 4);
+        assert!(demos.iter().all(is_legacy_fake_demo_profile));
+
+        let mut user_cfg = NetworkConfig::new_blank("my-real-mesh");
+        user_cfg.display_name = Some("我的真实组网".to_string());
+        user_cfg.peers = vec![easytier_gui_core::PeerConfig::new(
+            "tcp://198.51.100.10:11010",
+        )];
+        assert!(!is_legacy_fake_demo_profile(&user_cfg));
+        demos.push(user_cfg.clone());
+
+        for p in &demos {
+            storage.save_profile(p).unwrap();
+        }
+        let mut persisted = PersistedAppState {
+            selected_instance_id: Some(demos[0].instance_id),
+            profile_order: demos.iter().map(|p| p.instance_id).collect(),
+            ..Default::default()
+        };
+        storage.save_state(&persisted).unwrap();
+
+        let mut loaded = storage.load_profiles(&persisted).unwrap();
+        assert_eq!(loaded.len(), 5);
+        purge_legacy_fake_demo_profiles(&storage, &mut persisted, &mut loaded);
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].instance_id, user_cfg.instance_id);
+        assert_eq!(persisted.selected_instance_id, Some(user_cfg.instance_id));
+
+        let reloaded = storage.load_profiles(&persisted).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].instance_id, user_cfg.instance_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn peer_uri_validator_and_editor_field_tab_routing_work() {
+        assert!(validate_peer_uri_str("", true).is_err());
+        assert!(validate_peer_uri_str("bogus://1.2.3.4:11010", true).is_err());
+        assert!(validate_peer_uri_str("tcp://198.51.100.10", true).is_err());
+        assert_eq!(
+            validate_peer_uri_str(" tcp://198.51.100.10:11010 ", true).unwrap(),
+            "tcp://198.51.100.10:11010"
+        );
+        assert_eq!(map_editor_field_to_tab("network_name"), EditorTab::Basic);
+        assert_eq!(
+            map_editor_field_to_tab("proxy_networks[0].cidr"),
+            EditorTab::Routing
+        );
+        assert_eq!(
+            map_editor_field_to_tab("listeners[0]"),
+            EditorTab::Transport
+        );
+        assert_eq!(
+            map_editor_field_to_tab("port_forwards[0]"),
+            EditorTab::ForwardsAcl
+        );
+        assert_eq!(map_editor_field_to_tab("toml"), EditorTab::Toml);
+    }
+
+    #[test]
+    fn out_of_process_vpn_extension_covers_harmonyos_and_ios_only() {
+        assert!(platform_uses_out_of_process_vpn_extension(
+            TargetPlatform::HarmonyOs { desktop_2in1: false },
+            true,
+            false
+        ));
+        assert!(platform_uses_out_of_process_vpn_extension(
+            TargetPlatform::HarmonyOs { desktop_2in1: true },
+            true,
+            false
+        ));
+        assert!(platform_uses_out_of_process_vpn_extension(
+            TargetPlatform::Ios,
+            true,
+            false
+        ));
+        // `no_tun` (`enable_tun = false`) or `SimulatedPreview` runs in-process.
+        assert!(!platform_uses_out_of_process_vpn_extension(
+            TargetPlatform::Ios,
+            false,
+            false
+        ));
+        assert!(!platform_uses_out_of_process_vpn_extension(
+            TargetPlatform::Ios,
+            true,
+            true
+        ));
+        // Android (`VpnService.addDisallowedApplication`) and Desktop OSes run in-process.
+        assert!(!platform_uses_out_of_process_vpn_extension(
+            TargetPlatform::Android,
+            true,
+            false
+        ));
+        assert!(!platform_uses_out_of_process_vpn_extension(
+            TargetPlatform::MacOs,
+            true,
+            false
+        ));
+        assert!(!platform_uses_out_of_process_vpn_extension(
+            TargetPlatform::Windows,
+            true,
+            false
+        ));
+        assert!(!platform_uses_out_of_process_vpn_extension(
+            TargetPlatform::Linux,
+            true,
+            false
+        ));
+    }
 }

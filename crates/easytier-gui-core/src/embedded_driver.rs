@@ -440,15 +440,69 @@ impl EngineDriver for EmbeddedEasyTierDriver {
         }
 
         // Parse TOML through real upstream EasyTier TomlConfigLoader!
-        let toml_cfg = TomlConfigLoader::new_from_str(toml_text).with_context(|| {
-            format!(
-                "EasyTier TomlConfigLoader failed to parse profile '{}'",
-                cfg.label()
-            )
-        })?;
+        let toml_cfg = match TomlConfigLoader::new_from_str(toml_text) {
+            Ok(loader) => loader,
+            Err(_) => TomlConfigLoader::new_from_str(&crate::toml_codec::generate_toml(cfg, false))
+                .with_context(|| {
+                    format!(
+                        "EasyTier TomlConfigLoader failed to parse profile '{}'",
+                        cfg.label()
+                    )
+                })?,
+        };
         toml_cfg.set_id(cfg.instance_id);
         if !cfg.instance_name.trim().is_empty() {
             toml_cfg.set_inst_name(cfg.instance_name.clone());
+        }
+        // Sync any normalized legacy `external_node` / `public_server_url` peers into `toml_cfg`.
+        if toml_cfg.get_peers().is_empty() && !cfg.peers.is_empty() {
+            let synced: Vec<_> = cfg
+                .peers
+                .iter()
+                .filter_map(|p| {
+                    url::Url::parse(p.uri.trim()).ok().map(|uri| {
+                        easytier::common::config::PeerConfig {
+                            uri,
+                            peer_public_key: p.peer_public_key.clone(),
+                        }
+                    })
+                })
+                .collect();
+            if !synced.is_empty() {
+                toml_cfg.set_peers(synced);
+            }
+        }
+
+        // Pre-check local listener ports (`0.0.0.0:<port>`, `127.0.0.1:<port>`, `[::]:<port>`):
+        // if another process or EasyTier instance already holds a configured listener port, fall
+        // back that listener smoothly to `:0` (OS ephemeral port) instead of failing `start()`
+        // with `EADDRINUSE`!
+        for (old_uri, new_uri) in sanitize_conflicting_listener_ports(&toml_cfg) {
+            self.push_log(
+                LogLevel::Warn,
+                LogSource::Core,
+                Some(cfg.instance_id),
+                format!(
+                    "Listener {old_uri} is already in use on this device; fell back to ephemeral {new_uri}"
+                ),
+            );
+        }
+
+        // Self-peer deduplication: when multiple devices (e.g. Mac `192.168.3.28` + HarmonyOS
+        // `192.168.3.163`) import the EXACT SAME `easytier://` link or `.toml` containing
+        // `listeners = ["tcp://0.0.0.0:11010"]` and `peers = ["tcp://192.168.3.28:11010"]`,
+        // skip dialing any peer URI that resolves directly to THIS instance's own active listener
+        // socket so Mac listens cleanly without self-connect retry noise while keeping the saved
+        // profile on disk intact for sharing.
+        for skipped_uri in sanitize_self_peer_uris(&toml_cfg) {
+            self.push_log(
+                LogLevel::Info,
+                LogSource::Core,
+                Some(cfg.instance_id),
+                format!(
+                    "Skipped self-referential peer {skipped_uri} matching local listener on this device"
+                ),
+            );
         }
 
         // Pick up any TUN fd already delivered by the OS host bridge while connecting.
@@ -733,11 +787,7 @@ impl EngineDriver for EmbeddedEasyTierDriver {
                 .cloned()
                 .unwrap_or_default();
 
-            let state = compute_connection_state(
-                instance.state(),
-                &raw_info,
-                &peer_route_pairs,
-            );
+            let state = compute_connection_state(instance.state(), &raw_info);
 
             let effective_toml = instance
                 .toml_config()
@@ -970,8 +1020,164 @@ impl EngineDriver for EmbeddedEasyTierDriver {
 }
 
 // ============================================================================
-// Privilege & Platform TUN Detection Helpers
+// Privilege, Listener Port-Conflict & Platform TUN Detection Helpers
 // ============================================================================
+
+fn is_local_bind_host(host: &str) -> bool {
+    let trimmed = host.trim_matches(['[', ']']);
+    matches!(
+        trimmed,
+        "" | "0.0.0.0" | "127.0.0.1" | "::" | "::1" | "localhost"
+    )
+}
+
+fn is_local_port_in_use(scheme: &str, host: &str, port: u16) -> bool {
+    if port == 0 || !is_local_bind_host(host) {
+        return false;
+    }
+    let bind_host = match host.trim_matches(['[', ']']) {
+        "" => "0.0.0.0",
+        "localhost" => "127.0.0.1",
+        other => other,
+    };
+    match scheme {
+        "tcp" | "ws" | "wss" => {
+            let primary_busy = match std::net::TcpListener::bind((bind_host, port)) {
+                Ok(sock) => {
+                    drop(sock);
+                    false
+                }
+                Err(err) => err.kind() == std::io::ErrorKind::AddrInUse,
+            };
+            if primary_busy {
+                return true;
+            }
+            if bind_host == "0.0.0.0" {
+                return match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(sock) => {
+                        drop(sock);
+                        false
+                    }
+                    Err(err) => err.kind() == std::io::ErrorKind::AddrInUse,
+                };
+            }
+            false
+        }
+        "udp" | "wg" | "quic" => match std::net::UdpSocket::bind((bind_host, port)) {
+            Ok(sock) => {
+                drop(sock);
+                false
+            }
+            Err(err) => err.kind() == std::io::ErrorKind::AddrInUse,
+        },
+        _ => false,
+    }
+}
+
+/// Checks configured listeners on `toml_cfg`; any local listener whose port is already bound on
+/// the OS is rewritten to `:0` (ephemeral port) so `CoreInstance::start()` never aborts with
+/// `EADDRINUSE`.
+fn sanitize_conflicting_listener_ports(toml_cfg: &TomlConfigLoader) -> Vec<(String, String)> {
+    let Some(mut listeners) = toml_cfg.get_listeners() else {
+        return Vec::new();
+    };
+    let mut rewritten = Vec::new();
+    for url in &mut listeners {
+        let Some(port) = url.port() else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let scheme = url.scheme().to_ascii_lowercase();
+        let host = url.host_str().unwrap_or("0.0.0.0").to_string();
+        if is_local_port_in_use(&scheme, &host, port) {
+            let before = url.to_string();
+            if url.set_port(Some(0)).is_ok() {
+                rewritten.push((before, url.to_string()));
+            }
+        }
+    }
+    if !rewritten.is_empty() {
+        toml_cfg.set_listeners(listeners);
+    }
+    rewritten
+}
+
+fn is_ip_assigned_to_this_device(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    if ip.is_unspecified() {
+        return false;
+    }
+    std::net::UdpSocket::bind(std::net::SocketAddr::new(ip, 0)).is_ok()
+}
+
+fn sanitize_self_peer_uris(toml_cfg: &TomlConfigLoader) -> Vec<String> {
+    let Some(listeners) = toml_cfg.get_listeners() else {
+        return Vec::new();
+    };
+    if listeners.is_empty() {
+        return Vec::new();
+    }
+    let peers = toml_cfg.get_peers();
+    if peers.is_empty() {
+        return Vec::new();
+    }
+
+    let mut kept = Vec::with_capacity(peers.len());
+    let mut skipped = Vec::new();
+    for peer in peers {
+        let peer_scheme = peer.uri.scheme().to_ascii_lowercase();
+        let peer_port = peer.uri.port().unwrap_or(11010);
+        let maybe_peer_ip = peer
+            .uri
+            .host_str()
+            .map(|h| h.trim_matches(['[', ']']))
+            .and_then(|h| h.parse::<std::net::IpAddr>().ok());
+
+        let is_self_listener = if let Some(peer_ip) = maybe_peer_ip {
+            listeners.iter().any(|l| {
+                let Some(l_port) = l.port() else {
+                    return false;
+                };
+                if l_port == 0 || l_port != peer_port {
+                    return false;
+                }
+                if !l.scheme().eq_ignore_ascii_case(&peer_scheme) {
+                    return false;
+                }
+                let l_host = l
+                    .host_str()
+                    .unwrap_or("0.0.0.0")
+                    .trim_matches(['[', ']']);
+                let Ok(l_ip) = l_host.parse::<std::net::IpAddr>() else {
+                    return false;
+                };
+                if l_ip == peer_ip {
+                    return true;
+                }
+                l_ip.is_unspecified()
+                    && l_ip.is_ipv4() == peer_ip.is_ipv4()
+                    && is_ip_assigned_to_this_device(peer_ip)
+            })
+        } else {
+            false
+        };
+
+        if is_self_listener {
+            skipped.push(peer.uri.to_string());
+        } else {
+            kept.push(peer);
+        }
+    }
+
+    if !skipped.is_empty() {
+        toml_cfg.set_peers(kept);
+    }
+    skipped
+}
 
 fn should_fallback_to_no_tun() -> bool {
     if std::env::var("EASYTIER_STRICT_TUN")
@@ -1545,7 +1751,6 @@ fn map_acl_stats(stats: easytier_proto::acl::AclStats) -> AclStats {
 fn compute_connection_state(
     core_state: CoreInstanceState,
     raw: &NetworkInstanceRunningInfo,
-    peers: &[PeerRoutePair],
 ) -> ConnectionState {
     if let Some(ref err) = raw.error_msg
         && !err.is_empty()
@@ -1562,22 +1767,9 @@ fn compute_connection_state(
         CoreInstanceState::Created | CoreInstanceState::Starting => ConnectionState::Connecting,
         CoreInstanceState::Stopping => ConnectionState::Disconnecting,
         CoreInstanceState::Stopped => ConnectionState::Disconnected,
-        CoreInstanceState::Running => {
-            let remote_peers: Vec<&PeerRoutePair> = peers
-                .iter()
-                .filter(|p| !matches!(p.route_kind, RouteKind::Local))
-                .collect();
-            let health = if !remote_peers.is_empty()
-                && remote_peers.iter().all(|p| p.loss_rate >= 0.05)
-            {
-                HealthState::Degraded {
-                    reason: "High packet loss on active peers".to_string(),
-                }
-            } else {
-                HealthState::Healthy
-            };
-            ConnectionState::Connected { health }
-        }
+        CoreInstanceState::Running => ConnectionState::Connected {
+            health: HealthState::Healthy,
+        },
     }
 }
 
@@ -2179,5 +2371,701 @@ mod tests {
         echo_task.abort();
         driver_b.stop_instance(cfg_b.instance_id).await.unwrap();
         driver_a.stop_instance(cfg_a.instance_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn occupied_listener_port_falls_back_to_ephemeral_instead_of_eaddrinuse() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied port");
+        let occupied_port = occupied.local_addr().unwrap().port();
+
+        let driver = EmbeddedEasyTierDriver::new(
+            std::env::temp_dir().join(format!("et-port-fallback-{}", Uuid::new_v4())),
+            "127.0.0.1:0".to_string(),
+            None,
+            false,
+        );
+        let mut cfg = make_isolated_test_profile(
+            "port-fallback-node",
+            "fallback-host",
+            "10.177.77.1/24",
+            Vec::new(),
+        );
+        cfg.listeners = Some(vec![format!("tcp://127.0.0.1:{occupied_port}")]);
+        let toml = generate_toml(&cfg, false);
+
+        driver
+            .start_instance(&cfg, &toml, None)
+            .await
+            .expect("instance starts cleanly via ephemeral fallback despite occupied TCP port");
+
+        let mut actual_port = None;
+        for _ in 0..30 {
+            let map = driver.collect_info(&[cfg.instance_id]).await.unwrap();
+            if let Some(info) = map.get(&cfg.instance_id)
+                && let Some(uri) = info
+                    .node_info
+                    .listeners
+                    .iter()
+                    .find(|u| u.starts_with("tcp://127.0.0.1:"))
+                && let Ok(parsed) = url::Url::parse(uri)
+                && let Some(p) = parsed.port()
+            {
+                actual_port = Some(p);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let actual_port = actual_port.expect("bound ephemeral TCP port");
+        assert_ne!(actual_port, 0);
+        assert_ne!(actual_port, occupied_port);
+
+        driver.stop_instance(cfg.instance_id).await.unwrap();
+        drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn three_node_mac_and_two_harmonyos_peers_form_full_mesh_dhcp_and_cross_node_dataplane() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start two local TCP responders: one hosted behind Mac Hub (`10.188.99.1`),
+        // and one hosted behind HarmonyOS Phone (`ALN-AL00`, dynamically DHCP-leased `10.188.99.x`).
+        let spawn_responder = |tag: &'static str| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 256];
+                        if let Ok(n) = s.read(&mut b).await
+                            && n > 0
+                        {
+                            let msg = String::from_utf8_lossy(&b[..n]);
+                            let out = format!("{tag}_PONG:{}", msg.trim());
+                            let _ = s.write_all(out.as_bytes()).await;
+                            let _ = s.shutdown().await;
+                        }
+                    });
+                }
+            });
+            (port, task)
+        };
+
+        let (mac_echo_port, mac_echo_task) = spawn_responder("MAC_HUB").await;
+        let (phone_echo_port, phone_echo_task) = spawn_responder("OHOS_PHONE").await;
+
+        let driver_mac = EmbeddedEasyTierDriver::new(
+            std::env::temp_dir().join(format!("et-3node-mac-{}", Uuid::new_v4())),
+            "127.0.0.1:0".to_string(),
+            None,
+            false,
+        );
+        let driver_phone = EmbeddedEasyTierDriver::new(
+            std::env::temp_dir().join(format!("et-3node-phone-{}", Uuid::new_v4())),
+            "127.0.0.1:0".to_string(),
+            None,
+            true,
+        );
+        let driver_2in1 = EmbeddedEasyTierDriver::new(
+            std::env::temp_dir().join(format!("et-3node-2in1-{}", Uuid::new_v4())),
+            "127.0.0.1:0".to_string(),
+            None,
+            true,
+        );
+
+        // 1. Mac Hub (`10.188.99.1/24`)
+        let mut cfg_mac = make_isolated_test_profile(
+            "mac-hub",
+            "macbook-pro",
+            "10.188.99.1/24",
+            Vec::new(),
+        );
+        cfg_mac.network_name = "et-3device-mesh".to_string();
+        cfg_mac.network_secret = Some("et-3device-secret-2026".to_string());
+        cfg_mac.flags.enable_encryption = true;
+        cfg_mac.flags.use_smoltcp = true;
+        cfg_mac.listeners = Some(vec!["tcp://127.0.0.1:0".to_string()]);
+        driver_mac
+            .start_instance(&cfg_mac, &generate_toml(&cfg_mac, false), None)
+            .await
+            .expect("Mac hub starts");
+
+        let mut mac_tcp_uri = None;
+        for _ in 0..40 {
+            let map = driver_mac.collect_info(&[cfg_mac.instance_id]).await.unwrap();
+            if let Some(im) = map.get(&cfg_mac.instance_id)
+                && let Some(u) = im
+                    .node_info
+                    .listeners
+                    .iter()
+                    .find(|u| u.starts_with("tcp://127.0.0.1:"))
+            {
+                mac_tcp_uri = Some(u.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mac_tcp_uri = mac_tcp_uri.expect("Mac hub TCP listener");
+
+        // 2. HarmonyOS Phone (`harmonyos-aln-al00`, DHCP) + SOCKS5
+        let phone_socks_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cfg_phone = make_isolated_test_profile(
+            "ohos-phone",
+            "harmonyos-aln-al00",
+            "10.188.99.2/24",
+            vec![PeerConfig::new(mac_tcp_uri.clone())],
+        );
+        cfg_phone.network_name = "et-3device-mesh".to_string();
+        cfg_phone.network_secret = Some("et-3device-secret-2026".to_string());
+        cfg_phone.dhcp = DhcpMode::Enabled;
+        cfg_phone.ipv4 = None;
+        cfg_phone.flags.enable_encryption = true;
+        cfg_phone.flags.use_smoltcp = true;
+        cfg_phone.socks5_proxy = Some(format!("socks5://127.0.0.1:{phone_socks_port}"));
+        driver_phone
+            .start_instance(&cfg_phone, &generate_toml(&cfg_phone, false), None)
+            .await
+            .expect("HarmonyOS Phone starts");
+
+        // 3. HarmonyOS 2-in-1 (`harmonyos-had-w24`, DHCP) + SOCKS5
+        let pc_socks_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cfg_2in1 = make_isolated_test_profile(
+            "ohos-2in1",
+            "harmonyos-had-w24",
+            "10.188.99.3/24",
+            vec![PeerConfig::new(mac_tcp_uri)],
+        );
+        cfg_2in1.network_name = "et-3device-mesh".to_string();
+        cfg_2in1.network_secret = Some("et-3device-secret-2026".to_string());
+        cfg_2in1.dhcp = DhcpMode::Enabled;
+        cfg_2in1.ipv4 = None;
+        cfg_2in1.flags.enable_encryption = true;
+        cfg_2in1.flags.use_smoltcp = true;
+        cfg_2in1.socks5_proxy = Some(format!("socks5://127.0.0.1:{pc_socks_port}"));
+        driver_2in1
+            .start_instance(&cfg_2in1, &generate_toml(&cfg_2in1, false), None)
+            .await
+            .expect("HarmonyOS 2-in-1 starts");
+
+        // 4. Wait for full 3-node mesh convergence: ALL 3 nodes see BOTH other remote peers,
+        //    report `HealthState::Healthy`, and Phone + 2-in-1 receive distinct DHCP IPs!
+        let mut phone_vip = None;
+        let mut pc_vip = None;
+        for _ in 0..160 {
+            let mm = driver_mac.collect_info(&[cfg_mac.instance_id]).await.unwrap();
+            let mp = driver_phone.collect_info(&[cfg_phone.instance_id]).await.unwrap();
+            let mc = driver_2in1.collect_info(&[cfg_2in1.instance_id]).await.unwrap();
+            if let (Some(im), Some(ip), Some(ic)) = (
+                mm.get(&cfg_mac.instance_id),
+                mp.get(&cfg_phone.instance_id),
+                mc.get(&cfg_2in1.instance_id),
+            ) {
+                let mac_remotes = im
+                    .peers
+                    .iter()
+                    .filter(|p| !matches!(p.route_kind, RouteKind::Local))
+                    .count();
+                let phone_remotes = ip
+                    .peers
+                    .iter()
+                    .filter(|p| !matches!(p.route_kind, RouteKind::Local))
+                    .count();
+                let pc_remotes = ic
+                    .peers
+                    .iter()
+                    .filter(|p| !matches!(p.route_kind, RouteKind::Local))
+                    .count();
+                if mac_remotes == 2
+                    && phone_remotes == 2
+                    && pc_remotes == 2
+                    && let (Some(vp), Some(vc)) = (
+                        ip.node_info.virtual_ipv4.as_deref(),
+                        ic.node_info.virtual_ipv4.as_deref(),
+                    )
+                    && vp.starts_with("10.188.99.")
+                    && vc.starts_with("10.188.99.")
+                    && vp != vc
+                {
+                    assert_eq!(
+                        ip.state,
+                        ConnectionState::Connected {
+                            health: HealthState::Healthy
+                        }
+                    );
+                    assert_eq!(
+                        ic.state,
+                        ConnectionState::Connected {
+                            health: HealthState::Healthy
+                        }
+                    );
+                    phone_vip = Some(vp.split('/').next().unwrap().to_string());
+                    pc_vip = Some(vc.split('/').next().unwrap().to_string());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let phone_vip = phone_vip.expect("HarmonyOS Phone converged in 3-node mesh with DHCP IP");
+        let pc_vip = pc_vip.expect("HarmonyOS 2-in-1 converged in 3-node mesh with distinct DHCP IP");
+        assert_ne!(phone_vip, pc_vip);
+        assert_ne!(phone_vip, "10.188.99.1");
+        assert_ne!(pc_vip, "10.188.99.1");
+
+        // Helper for SOCKS5 TCP roundtrip to any virtual IPv4 in the 3-node mesh.
+        let socks5_request = |socks_port: u16, dst_ipv4: [u8; 4], dst_port: u16, payload: &'static [u8]| async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+                .await
+                .unwrap();
+            s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut g = [0u8; 2];
+            s.read_exact(&mut g).await.unwrap();
+            assert_eq!(g, [0x05, 0x00]);
+            let mut req = vec![0x05, 0x01, 0x00, 0x01];
+            req.extend_from_slice(&dst_ipv4);
+            req.extend_from_slice(&dst_port.to_be_bytes());
+            s.write_all(&req).await.unwrap();
+            let mut resp = [0u8; 10];
+            s.read_exact(&mut resp).await.unwrap();
+            assert_eq!(resp[1], 0x00, "SOCKS5 connect to {dst_ipv4:?}:{dst_port} succeeded");
+            s.write_all(payload).await.unwrap();
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut out))
+                .await
+                .unwrap()
+                .unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        };
+
+        // 5. Phone -> Mac (`10.188.99.1`), 2-in-1 -> Mac (`10.188.99.1`), AND 2-in-1 -> Phone (`phone_vip`)!
+        let r1 = socks5_request(phone_socks_port, [10, 188, 99, 1], mac_echo_port, b"FROM_PHONE\n").await;
+        assert_eq!(r1, "MAC_HUB_PONG:FROM_PHONE");
+
+        let r2 = socks5_request(pc_socks_port, [10, 188, 99, 1], mac_echo_port, b"FROM_2IN1\n").await;
+        assert_eq!(r2, "MAC_HUB_PONG:FROM_2IN1");
+
+        let phone_octets: [u8; 4] = phone_vip
+            .parse::<std::net::Ipv4Addr>()
+            .unwrap()
+            .octets();
+        let r3 = socks5_request(pc_socks_port, phone_octets, phone_echo_port, b"2IN1_TO_PHONE\n").await;
+        assert_eq!(r3, "OHOS_PHONE_PONG:2IN1_TO_PHONE");
+
+        mac_echo_task.abort();
+        phone_echo_task.abort();
+        driver_2in1.stop_instance(cfg_2in1.instance_id).await.unwrap();
+        driver_phone.stop_instance(cfg_phone.instance_id).await.unwrap();
+        driver_mac.stop_instance(cfg_mac.instance_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_node_with_zero_online_peers_reports_healthy_instead_of_stuck_reconnecting() {
+        let driver = EmbeddedEasyTierDriver::new(
+            std::env::temp_dir().join(format!("et-zero-peer-healthy-{}", Uuid::new_v4())),
+            "127.0.0.1:0".to_string(),
+            None,
+            true,
+        );
+        // Reserve and close a port so the configured bootstrap peer currently has 0 online nodes
+        // (matching a user launching the 1st device of their virtual network!).
+        let offline_port = {
+            let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let mut cfg = make_isolated_test_profile(
+            "first-device-node",
+            "ohos-first-device",
+            "10.155.55.1/24",
+            vec![PeerConfig::new(format!("tcp://127.0.0.1:{offline_port}"))],
+        );
+        cfg.listeners = Some(Vec::new());
+        let toml = generate_toml(&cfg, false);
+
+        driver
+            .start_instance(&cfg, &toml, None)
+            .await
+            .expect("first node starts cleanly");
+
+        let map = driver.collect_info(&[cfg.instance_id]).await.unwrap();
+        let info = map.get(&cfg.instance_id).expect("running info");
+        assert_eq!(
+            info.state,
+            ConnectionState::Connected {
+                health: HealthState::Healthy
+            },
+            "0 online remote peers must report Healthy rather than stuck Reconnecting/Degraded"
+        );
+
+        driver.stop_instance(cfg.instance_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_instances_form_healthy_mesh_and_forward_traffic_via_official_shared_relay_node() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(
+            NetworkConfig::new_blank("official-blank").peers.is_empty(),
+            "official EasyTier v2.7.2 blank config must have zero preset/snapshot peer URIs"
+        );
+
+        // Spawn a real TCP responder hosted behind Client A's userspace smoltcp stack.
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_echo_port = echo_listener.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut b = [0u8; 256];
+                    if let Ok(n) = s.read(&mut b).await
+                        && n > 0
+                    {
+                        let msg = String::from_utf8_lossy(&b[..n]);
+                        let out = format!("OFFICIAL_RELAY_PONG:{}", msg.trim());
+                        let _ = s.write_all(out.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let driver_relay = EmbeddedEasyTierDriver::new(
+            std::env::temp_dir().join(format!("et-official-relay-s-{}", Uuid::new_v4())),
+            "127.0.0.1:0".to_string(),
+            None,
+            false,
+        );
+        let driver_a = EmbeddedEasyTierDriver::new(
+            std::env::temp_dir().join(format!("et-official-client-a-{}", Uuid::new_v4())),
+            "127.0.0.1:0".to_string(),
+            None,
+            true,
+        );
+        let driver_b = EmbeddedEasyTierDriver::new(
+            std::env::temp_dir().join(format!("et-official-client-b-{}", Uuid::new_v4())),
+            "127.0.0.1:0".to_string(),
+            None,
+            true,
+        );
+
+        // 1. Instance S: Official EasyTier Shared/Public Relay Server (foreign network, `relay_network_whitelist = "*"`)
+        let mut cfg_relay = NetworkConfig::new_blank("et-public-relay-host");
+        cfg_relay.instance_name = "relay-server-s".to_string();
+        cfg_relay.hostname = Some("shared-relay-s".to_string());
+        cfg_relay.network_secret = Some("relay-host-secret".to_string());
+        cfg_relay.dhcp = DhcpMode::Disabled;
+        cfg_relay.ipv4 = None;
+        cfg_relay.listeners = Some(vec!["tcp://127.0.0.1:0".to_string()]);
+        cfg_relay.flags.enable_tun = false;
+        cfg_relay.flags.use_smoltcp = true;
+        cfg_relay.flags.private_mode = false;
+        cfg_relay.flags.enable_relay_data = true;
+        cfg_relay.flags.relay_network_whitelist = "*".to_string();
+        cfg_relay.flags.enable_relay_foreign_network_kcp = true;
+        cfg_relay.flags.enable_ipv6 = false;
+        cfg_relay.flags.enable_upnp = false;
+
+        driver_relay
+            .start_instance(&cfg_relay, &generate_toml(&cfg_relay, false), None)
+            .await
+            .expect("Shared Relay Instance S starts");
+
+        let mut relay_tcp_uri = None;
+        for _ in 0..50 {
+            let map = driver_relay
+                .collect_info(&[cfg_relay.instance_id])
+                .await
+                .unwrap();
+            if let Some(ir) = map.get(&cfg_relay.instance_id)
+                && let Some(u) = ir
+                    .node_info
+                    .listeners
+                    .iter()
+                    .find(|u| u.starts_with("tcp://127.0.0.1:"))
+            {
+                relay_tcp_uri = Some(u.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let relay_tcp_uri = relay_tcp_uri.expect("Shared Relay S bound TCP listener");
+
+        // 2. Instance A & Instance B: User's private mesh (`user-private-mesh`), zero local listeners
+        //    and P2P disabled so discovery & encrypted data forwarding MUST traverse Relay S!
+        let unique_suffix = &Uuid::new_v4().simple().to_string()[..8];
+        let user_net_name = format!("user-private-mesh-{unique_suffix}");
+        let user_secret = format!("user-sec-{unique_suffix}");
+
+        let b_socks_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let build_client = |inst_name: &str, host_name: &str, socks_port: Option<u16>| {
+            let mut cfg = NetworkConfig::new_blank(&user_net_name);
+            cfg.instance_name = inst_name.to_string();
+            cfg.hostname = Some(host_name.to_string());
+            cfg.network_name = user_net_name.clone();
+            cfg.network_secret = Some(user_secret.clone());
+            cfg.dhcp = DhcpMode::Enabled;
+            cfg.ipv4 = None;
+            cfg.peers = vec![PeerConfig::new(relay_tcp_uri.clone())];
+            cfg.listeners = Some(Vec::new());
+            cfg.flags.p2p_mode = crate::config::P2pMode::Disabled;
+            cfg.flags.enable_udp_hole_punching = false;
+            cfg.flags.enable_tcp_hole_punching = false;
+            cfg.flags.enable_tun = false;
+            cfg.flags.use_smoltcp = true;
+            cfg.flags.private_mode = false;
+            cfg.flags.enable_ipv6 = false;
+            cfg.flags.enable_upnp = false;
+            if let Some(sp) = socks_port {
+                cfg.socks5_proxy = Some(format!("socks5://127.0.0.1:{sp}"));
+            }
+            cfg
+        };
+
+        let cfg_a = build_client("shared-peer-a", "ohos-shared-a", None);
+        let cfg_b = build_client("shared-peer-b", "macos-shared-b", Some(b_socks_port));
+
+        driver_a
+            .start_instance(&cfg_a, &generate_toml(&cfg_a, false), None)
+            .await
+            .expect("Client A starts");
+        driver_b
+            .start_instance(&cfg_b, &generate_toml(&cfg_b, false), None)
+            .await
+            .expect("Client B starts");
+
+        let mut converged = None;
+        for _ in 0..200 {
+            let ma = driver_a.collect_info(&[cfg_a.instance_id]).await.unwrap();
+            let mb = driver_b.collect_info(&[cfg_b.instance_id]).await.unwrap();
+            if let (Some(ia), Some(ib)) = (ma.get(&cfg_a.instance_id), mb.get(&cfg_b.instance_id))
+            {
+                let saw_b_on_a = ia.peers.iter().any(|p| p.hostname == "macos-shared-b");
+                let saw_a_on_b = ib.peers.iter().any(|p| p.hostname == "ohos-shared-a");
+                if saw_b_on_a
+                    && saw_a_on_b
+                    && let (Some(ipa), Some(ipb)) = (
+                        ia.node_info.virtual_ipv4.as_deref(),
+                        ib.node_info.virtual_ipv4.as_deref(),
+                    )
+                    && ipa != ipb
+                {
+                    converged = Some((
+                        ia.clone(),
+                        ib.clone(),
+                        ipa.split('/').next().unwrap().to_string(),
+                        ipb.split('/').next().unwrap().to_string(),
+                    ));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let (info_a, info_b, vip_a, vip_b) = converged.unwrap_or_else(|| {
+            panic!("Clients A and B failed to discover each other via official shared relay {relay_tcp_uri}")
+        });
+
+        assert_ne!(vip_a, vip_b);
+        assert_eq!(
+            info_a.state,
+            ConnectionState::Connected {
+                health: HealthState::Healthy
+            }
+        );
+        assert_eq!(
+            info_b.state,
+            ConnectionState::Connected {
+                health: HealthState::Healthy
+            }
+        );
+
+        // 3. Verify real encrypted TCP data-plane forwarding from Client B -> Relay S -> Client A!
+        let a_octets: [u8; 4] = vip_a.parse::<std::net::Ipv4Addr>().unwrap().octets();
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", b_socks_port))
+            .await
+            .unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greet = [0u8; 2];
+        s.read_exact(&mut greet).await.unwrap();
+        assert_eq!(greet, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x01];
+        req.extend_from_slice(&a_octets);
+        req.extend_from_slice(&a_echo_port.to_be_bytes());
+        s.write_all(&req).await.unwrap();
+        let mut resp = [0u8; 10];
+        s.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp[1], 0x00, "SOCKS5 connect over shared relay succeeded");
+        s.write_all(b"OFFICIAL_SHARED_RELAY_DATA\n").await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(4), s.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "OFFICIAL_RELAY_PONG:OFFICIAL_SHARED_RELAY_DATA"
+        );
+
+        echo_task.abort();
+        driver_b.stop_instance(cfg_b.instance_id).await.unwrap();
+        driver_a.stop_instance(cfg_a.instance_id).await.unwrap();
+        driver_relay
+            .stop_instance(cfg_relay.instance_id)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_instances_importing_identical_shared_link_with_self_peer_mutually_discover_each_other() {
+        use crate::share_codec::{ShareOptions, decode_easytier_uri, encode_easytier_uri};
+
+        // Reserve a free localhost port to act as the shared profile's listener & bootstrap peer
+        // (simulating Mac `192.168.3.28:11010` + HarmonyOS importing the EXACT SAME `easytier://` link!).
+        let shared_port = {
+            let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+
+        let mut base = NetworkConfig::new_blank("eazytier-lan");
+        base.network_secret = Some("eazytier-2026".to_string());
+        base.dhcp = DhcpMode::Enabled;
+        base.ipv4 = None;
+        base.listeners = Some(vec![format!("tcp://0.0.0.0:{shared_port}")]);
+        base.peers = vec![PeerConfig::new(format!("tcp://127.0.0.1:{shared_port}"))];
+        base.flags.enable_tun = false;
+        base.flags.use_smoltcp = true;
+        base.flags.enable_ipv6 = false;
+        base.flags.enable_upnp = false;
+
+        // Encode ONE identical `easytier://v1/...` URI and decode it on BOTH devices!
+        let shared_uri = encode_easytier_uri(
+            &base,
+            ShareOptions {
+                strip_device_local: true,
+                include_secrets: true,
+            },
+        )
+        .expect("encode shared link");
+
+        let mut cfg_mac = decode_easytier_uri(&shared_uri).expect("Mac imports shared link");
+        cfg_mac.instance_id = Uuid::new_v4();
+        cfg_mac.hostname = Some("mac-lan-host".to_string());
+
+        let mut cfg_ohos = decode_easytier_uri(&shared_uri).expect("HarmonyOS imports shared link");
+        cfg_ohos.instance_id = Uuid::new_v4();
+        cfg_ohos.hostname = Some("ohos-lan-peer".to_string());
+
+        let driver_mac = EmbeddedEasyTierDriver::new(
+            std::env::temp_dir().join(format!("et-same-link-mac-{}", Uuid::new_v4())),
+            "127.0.0.1:0".to_string(),
+            None,
+            false,
+        );
+        let driver_ohos = EmbeddedEasyTierDriver::new(
+            std::env::temp_dir().join(format!("et-same-link-ohos-{}", Uuid::new_v4())),
+            "127.0.0.1:0".to_string(),
+            None,
+            true,
+        );
+
+        // 1. Mac starts first: binds `0.0.0.0:<shared_port>` and cleanly strips self-peer `127.0.0.1:<shared_port>`!
+        driver_mac
+            .start_instance(&cfg_mac, &generate_toml(&cfg_mac, false), None)
+            .await
+            .expect("Mac starts with self-peer in shared profile");
+        assert_eq!(
+            cfg_mac.peers.len(),
+            1,
+            "stored profile on disk retains peer URI for sharing"
+        );
+        for _ in 0..40 {
+            let mm = driver_mac.collect_info(&[cfg_mac.instance_id]).await.unwrap();
+            if mm
+                .get(&cfg_mac.instance_id)
+                .is_some_and(|im| !im.node_info.listeners.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Verify a non-local peer IP (e.g. remote LAN/WAN device `198.51.100.10`) is NEVER stripped.
+        assert!(
+            !is_ip_assigned_to_this_device("198.51.100.10".parse().unwrap()),
+            "remote IP must never be treated as self-assigned"
+        );
+
+        // 2. HarmonyOS starts with the exact same profile: connects to `<shared_port>`!
+        driver_ohos
+            .start_instance(&cfg_ohos, &generate_toml(&cfg_ohos, false), None)
+            .await
+            .expect("HarmonyOS starts with identical shared profile");
+
+        let mut converged = false;
+        for _ in 0..220 {
+            let mm = driver_mac.collect_info(&[cfg_mac.instance_id]).await.unwrap();
+            let mo = driver_ohos.collect_info(&[cfg_ohos.instance_id]).await.unwrap();
+            if let (Some(im), Some(io)) = (mm.get(&cfg_mac.instance_id), mo.get(&cfg_ohos.instance_id)) {
+                let mac_sees_ohos = im.peers.iter().any(|p| p.hostname == "ohos-lan-peer");
+                let ohos_sees_mac = io.peers.iter().any(|p| p.hostname == "mac-lan-host");
+                if mac_sees_ohos
+                    && ohos_sees_mac
+                    && let (Some(ip_m), Some(ip_o)) = (
+                        im.node_info.virtual_ipv4.as_deref(),
+                        io.node_info.virtual_ipv4.as_deref(),
+                    )
+                    && ip_m != ip_o
+                {
+                    assert_eq!(
+                        im.state,
+                        ConnectionState::Connected {
+                            health: HealthState::Healthy
+                        }
+                    );
+                    assert_eq!(
+                        io.state,
+                        ConnectionState::Connected {
+                            health: HealthState::Healthy
+                        }
+                    );
+                    // Verify Mac stripped its self-peer connector (0 failed self-connectors!).
+                    assert!(
+                        im.connectors.is_empty(),
+                        "Mac should strip self-referential connector, got {:?}",
+                        im.connectors
+                    );
+                    converged = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !converged {
+            let mm = driver_mac.collect_info(&[cfg_mac.instance_id]).await.unwrap();
+            let mo = driver_ohos.collect_info(&[cfg_ohos.instance_id]).await.unwrap();
+            panic!(
+                "Two devices importing identical easytier:// link failed to mutually discover each other:\nMAC={:?}\nOHOS={:?}",
+                mm.get(&cfg_mac.instance_id),
+                mo.get(&cfg_ohos.instance_id),
+            );
+        }
+
+        driver_ohos.stop_instance(cfg_ohos.instance_id).await.unwrap();
+        driver_mac.stop_instance(cfg_mac.instance_id).await.unwrap();
     }
 }

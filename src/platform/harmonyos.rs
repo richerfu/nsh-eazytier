@@ -10,7 +10,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use easytier_gui_core::{ProfileStorage, SplitTunnelMode, SplitTunnelPolicy};
+use easytier_gui_core::{
+    ProfileStorage, RunningInstanceInfo, SplitTunnelMode, SplitTunnelPolicy,
+};
 use nsh_core::prelude::*;
 use serde_json::json;
 use uuid::Uuid;
@@ -30,15 +32,69 @@ struct LiveViewThrottle {
     last_signature: String,
 }
 
-pub type HarmonyVpnReadyFn = Box<dyn Fn(Option<Uuid>, Option<u64>, Option<i32>) + 'static>;
+/// Payload emitted by `EasyTierHostProvider.ets` when `EasyTierVpnExtensionAbility` (`:vpn`)
+/// finishes creating `vpn-tun` and starting its embedded EasyTier `v2.7.2` runtime.
+#[derive(Debug, Clone, Default)]
+pub struct HarmonyVpnReadyEvent {
+    pub instance_id: Option<Uuid>,
+    pub attempt_id: Option<String>,
+    pub generation: Option<u64>,
+    pub tun_fd: Option<i32>,
+    pub engine_mode: Option<String>,
+    pub virtual_ipv4: Option<String>,
+    pub telemetry: Option<RunningInstanceInfo>,
+}
+
+pub type HarmonyVpnConnectingFn = Box<dyn Fn(Option<Uuid>, Option<u64>) + 'static>;
+pub type HarmonyVpnReadyFn = Box<dyn Fn(HarmonyVpnReadyEvent) + 'static>;
+pub type HarmonyVpnTelemetryFn = Box<dyn Fn(Option<Uuid>, RunningInstanceInfo) + 'static>;
+pub type HarmonyVpnStoppedFn = Box<dyn Fn(Option<Uuid>) + 'static>;
 pub type HarmonyVpnErrorFn = Box<dyn Fn(Option<Uuid>, String) + 'static>;
 
 /// HarmonyOS host event callback bundle subscribed at app root initialization.
 pub struct HarmonyHostCallbacks {
     pub on_anti_peep: Box<dyn Fn(bool) + 'static>,
+    pub on_vpn_connecting: HarmonyVpnConnectingFn,
     pub on_vpn_ready: HarmonyVpnReadyFn,
+    pub on_vpn_telemetry: HarmonyVpnTelemetryFn,
+    pub on_vpn_stopped: HarmonyVpnStoppedFn,
     pub on_vpn_error: HarmonyVpnErrorFn,
     pub on_qr_scan_result: Box<dyn Fn(String) + 'static>,
+}
+
+fn parse_optional_instance_id(val: &serde_json::Value) -> Option<Uuid> {
+    val.get("instanceId")
+        .or_else(|| val.get("instance_id"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+}
+
+/// Parses a [`RunningInstanceInfo`] snapshot from any `easytier.vpnTelemetry` / `vpnReady` JSON
+/// shape (`telemetryJson` string, nested `telemetry`/`info` object or string, or root object).
+pub(crate) fn parse_harmony_telemetry_payload(
+    val: &serde_json::Value,
+) -> Option<RunningInstanceInfo> {
+    for key in ["telemetryJson", "telemetry_json", "infoJson", "telemetry", "info"] {
+        if let Some(field) = val.get(key) {
+            if let Some(raw_str) = field.as_str()
+                && !raw_str.trim().is_empty()
+                && let Ok(parsed) = serde_json::from_str::<RunningInstanceInfo>(raw_str)
+            {
+                return Some(parsed);
+            }
+            if field.is_object()
+                && let Ok(parsed) = serde_json::from_value::<RunningInstanceInfo>(field.clone())
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    if val.get("node_info").is_some()
+        && let Ok(parsed) = serde_json::from_value::<RunningInstanceInfo>(val.clone())
+    {
+        return Some(parsed);
+    }
+    None
 }
 
 /// HarmonyOS platform bridge covering Phone, Tablet/Foldable, and HarmonyOS 2-in-1.
@@ -106,7 +162,8 @@ impl HarmonyOsBridge {
     }
 
     /// Subscribes the active NSH surface to HarmonyOS host events (`easytier.antiPeep`,
-    /// `easytier.vpnReady`, `easytier.vpnError`, `easytier.qrScanResult`).
+    /// `easytier.vpnConnecting`, `easytier.vpnReady`, `easytier.vpnTelemetry`,
+    /// `easytier.vpnStopped`, `easytier.vpnError`, `easytier.qrScanResult`).
     pub fn attach_host_listeners(callbacks: HarmonyHostCallbacks) {
         if try_os().is_none() {
             return;
@@ -120,28 +177,61 @@ impl HarmonyOsBridge {
             on_anti_peep(active);
         });
 
+        let on_vpn_connecting = callbacks.on_vpn_connecting;
+        on_host_event("easytier.vpnConnecting", move |val| {
+            let instance_id = parse_optional_instance_id(val);
+            let generation = val.get("generation").and_then(|v| v.as_u64());
+            on_vpn_connecting(instance_id, generation);
+        });
+
         let on_vpn_ready = callbacks.on_vpn_ready;
         on_host_event("easytier.vpnReady", move |val| {
-            let instance_id = val
-                .get("instanceId")
-                .and_then(|v| v.as_str())
-                .and_then(|s| Uuid::parse_str(s).ok());
-            let generation = val.get("generation").and_then(|v| v.as_u64());
-            let tun_fd = val
-                .get("tunFd")
-                .or_else(|| val.get("fd"))
-                .or_else(|| val.get("tun_fd"))
-                .and_then(|v| v.as_i64())
-                .and_then(|n| i32::try_from(n).ok());
-            on_vpn_ready(instance_id, generation, tun_fd);
+            let ev = HarmonyVpnReadyEvent {
+                instance_id: parse_optional_instance_id(val),
+                attempt_id: val
+                    .get("attemptId")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                generation: val.get("generation").and_then(|v| v.as_u64()),
+                tun_fd: val
+                    .get("tunFd")
+                    .or_else(|| val.get("fd"))
+                    .or_else(|| val.get("tun_fd"))
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| i32::try_from(n).ok()),
+                engine_mode: val
+                    .get("engineMode")
+                    .or_else(|| val.get("engine_mode"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                virtual_ipv4: val
+                    .get("virtualIpv4")
+                    .or_else(|| val.get("virtual_ipv4"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string),
+                telemetry: parse_harmony_telemetry_payload(val),
+            };
+            on_vpn_ready(ev);
+        });
+
+        let on_vpn_telemetry = callbacks.on_vpn_telemetry;
+        on_host_event("easytier.vpnTelemetry", move |val| {
+            let instance_id = parse_optional_instance_id(val);
+            if let Some(info) = parse_harmony_telemetry_payload(val) {
+                on_vpn_telemetry(instance_id, info);
+            }
+        });
+
+        let on_vpn_stopped = callbacks.on_vpn_stopped;
+        on_host_event("easytier.vpnStopped", move |val| {
+            let instance_id = parse_optional_instance_id(val);
+            on_vpn_stopped(instance_id);
         });
 
         let on_vpn_error = callbacks.on_vpn_error;
         on_host_event("easytier.vpnError", move |val| {
-            let instance_id = val
-                .get("instanceId")
-                .and_then(|v| v.as_str())
-                .and_then(|s| Uuid::parse_str(s).ok());
+            let instance_id = parse_optional_instance_id(val);
             let message = val
                 .get("message")
                 .and_then(|v| v.as_str())
@@ -228,6 +318,16 @@ impl PlatformBridge for HarmonyOsBridge {
         Ok(())
     }
 
+    fn notify_network_roam(&self, instance_id: Uuid, toml_config: &str) -> Result<(), String> {
+        if try_os().is_some() {
+            let mut payload = extract_tun_bootstrap_fields(toml_config);
+            payload.insert("instanceId".into(), json!(instance_id.to_string()));
+            payload.insert("tomlConfig".into(), json!(toml_config));
+            host_post("easytier.vpnReconnect", serde_json::Value::Object(payload));
+        }
+        Ok(())
+    }
+
     fn check_orphan_recovery(&self) -> OrphanRecoveryStatus {
         let stale = self
             .orphan_marker
@@ -242,6 +342,14 @@ impl PlatformBridge for HarmonyOsBridge {
             },
             None => OrphanRecoveryStatus::Clean,
         }
+    }
+
+    fn acknowledge_vpn_lifecycle_settled(&self) -> Result<(), String> {
+        if let Ok(mut marker) = self.orphan_marker.lock() {
+            *marker = None;
+        }
+        self.persist_fence_file(None);
+        Ok(())
     }
 
     fn clear_orphan_fence(&self) -> Result<(), String> {
@@ -358,5 +466,51 @@ impl PlatformBridge for HarmonyOsBridge {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use easytier_gui_core::{ConnectionState, HealthState};
+
+    use super::*;
+
+    #[test]
+    fn parses_harmony_telemetry_from_string_nested_object_and_root() {
+        let id = Uuid::new_v4();
+        let mut snap = RunningInstanceInfo {
+            instance_id: id,
+            state: ConnectionState::Connected {
+                health: HealthState::Healthy,
+            },
+            rx_bps: 4096,
+            tx_bps: 2048,
+            ..Default::default()
+        };
+        snap.node_info.virtual_ipv4 = Some("10.144.144.8/24".to_string());
+        let raw_json = serde_json::to_string(&snap).unwrap();
+
+        let wrapped_str = json!({
+            "instanceId": id.to_string(),
+            "telemetryJson": raw_json,
+        });
+        let p1 = parse_harmony_telemetry_payload(&wrapped_str).expect("telemetryJson string");
+        assert_eq!(p1.instance_id, id);
+        assert_eq!(
+            p1.node_info.virtual_ipv4.as_deref(),
+            Some("10.144.144.8/24")
+        );
+        assert_eq!(p1.rx_bps, 4096);
+
+        let wrapped_obj = json!({
+            "instanceId": id.to_string(),
+            "telemetry": serde_json::to_value(&snap).unwrap(),
+        });
+        let p2 = parse_harmony_telemetry_payload(&wrapped_obj).expect("nested telemetry object");
+        assert_eq!(p2.instance_id, id);
+
+        let root_val = serde_json::to_value(&snap).unwrap();
+        let p3 = parse_harmony_telemetry_payload(&root_val).expect("root RunningInstanceInfo");
+        assert_eq!(p3.instance_id, id);
     }
 }

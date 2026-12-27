@@ -19,12 +19,12 @@ pub const MAX_VPN_PORTAL_CLIENTS: usize = 64;
 
 pub use config::{
     AclAction, AclChain, AclChainType, AclConfig, AclGroupDeclaration, AclGroupInfo,
-    AclIntentRule, AclProtocol, AclRule, AuthMode, CommunityNode, CompressionAlgo,
-    ConfigPermission, ConfigSource, DhcpMode, DnsConfig, DnsRecord, DnsRecordType, DnsZoneConfig,
+    AclIntentRule, AclProtocol, AclRule, AuthMode, CompressionAlgo, ConfigPermission,
+    ConfigSource, DhcpMode, DnsConfig, DnsRecord, DnsRecordType, DnsZoneConfig,
     EncryptionAlgorithm, ManagedCredentialConfig, NetworkConfig, NetworkFlags, P2pMode,
     PeerConfig, PortForwardConfig, PortForwardProto, ProxyNetworkConfig, SecureModeConfig,
     TargetOsHint, ValidationIssue, ValidationReport, ValidationSeverity, VpnPortalClientConfig,
-    VpnPortalConfig, community_shared_nodes, parse_ipv4_inet,
+    VpnPortalConfig, parse_ipv4_inet,
 };
 #[cfg(feature = "embedded-easytier")]
 pub use embedded_driver::EmbeddedEasyTierDriver;
@@ -34,9 +34,11 @@ pub use engine::{
     SimulatedDriver, VpnPortalClientPatch, VpnPortalPatchAction,
 };
 pub use ffi::{
-    easytier_gui_attach_tun_fd, easytier_gui_last_error, easytier_gui_register_socket_protector,
-    easytier_gui_start_instance, easytier_gui_stop_instance, exported_ffi_symbol_table,
-    global_attach_tun_fd, global_get_mobile_tun_config_json, global_start_instance,
+    easytier_gui_attach_tun_fd, easytier_gui_collect_info_json,
+    easytier_gui_get_mobile_tun_config_json, easytier_gui_last_error,
+    easytier_gui_register_socket_protector, easytier_gui_start_instance,
+    easytier_gui_stop_instance, exported_ffi_symbol_table, global_attach_tun_fd,
+    global_collect_info_json, global_get_mobile_tun_config_json, global_start_instance,
     global_stop_instance, install_socket_protector_fn,
 };
 pub use model::{

@@ -3244,7 +3244,7 @@ tld_dns_zone = "corp.internal."
         assert_eq!(routes[0].mapped_cidr.as_deref(), Some("10.20.10.0/24"));
         assert!(routes[1].is_exit_node);
 
-        let conn_json = serde_json::json!([{"url": "tcp://public.easytier.cn:11010", "status": "CONNECTED"}]);
+        let conn_json = serde_json::json!([{"url": "tcp://198.51.100.10:11010", "status": "CONNECTED"}]);
         assert_eq!(parse_cli_connectors_json(&conn_json)[0].status, ConnectorStatus::Connected);
 
         let mapped_json = serde_json::json!(["udp://203.0.113.10:11010", {"url": "wg://203.0.113.10:11011"}]);

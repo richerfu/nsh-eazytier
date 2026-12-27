@@ -62,10 +62,30 @@ pub struct ProfileStorage {
 
 impl ProfileStorage {
     /// Creates storage anchored at the OS-appropriate application data directory.
+    ///
+    /// On HarmonyOS (`aarch64-unknown-linux-ohos`) and Android (`target_os = "android"`),
+    /// `$HOME` is unset inside the app sandbox so `dirs::data_dir()` returns `None`; we check
+    /// `EASYTIER_DATA_DIR`, HarmonyOS EL2 sandbox directories, and Android app-private sandbox
+    /// directories (`/data/user/0/com.eazytier.eazytier/files` and
+    /// `/data/data/com.eazytier.eazytier/files`) before `dirs::data_dir()`.
     pub fn default_app_dir() -> Self {
-        let base = dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("easytier-gui");
+        let env_override = std::env::var("EASYTIER_DATA_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let android_roots = [
+            Path::new("/data/user/0/com.eazytier.eazytier"),
+            Path::new("/data/data/com.eazytier.eazytier"),
+        ];
+        let base = resolve_default_app_base_dir(
+            env_override,
+            Path::new("/data/storage/el2/base"),
+            cfg!(target_env = "ohos"),
+            &android_roots,
+            cfg!(target_os = "android"),
+            dirs::data_dir().or_else(dirs::home_dir),
+        );
         Self::new(base)
     }
 
@@ -135,6 +155,13 @@ impl ProfileStorage {
                 continue;
             };
             if let Ok((mut cfg, perm)) = parse_toml(&raw) {
+                if let Some(file_id) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                {
+                    cfg.instance_id = file_id;
+                }
                 cfg.permission = perm;
                 if let Some(meta) = state.profile_meta.get(&cfg.instance_id) {
                     cfg.display_name = meta.display_name.clone();
@@ -252,9 +279,9 @@ impl ProfileStorage {
         prod.network_secret = Some("et_prod_mesh_secret_2026".into());
         prod.secure_mode.enabled = true;
         prod.peers = vec![
-            PeerConfig::new("tcp://public.easytier.cn:11010"),
+            PeerConfig::new("tcp://198.51.100.10:11010"),
             PeerConfig {
-                uri: "wg://hk.public.easytier.top:11011".into(),
+                uri: "wg://198.51.100.11:11011".into(),
                 peer_public_key: Some("k8Z4pQ9wN2mR5vT8xY1bC3dF6hJ0lM4nP7qS9uW2zA0=".into()),
             },
         ];
@@ -345,7 +372,7 @@ impl ProfileStorage {
         home.network_secret = Some("home_lab_secret_99".into());
         home.flags.enable_kcp_proxy = true;
         home.flags.latency_first = true;
-        home.peers = vec![PeerConfig::new("udp://public.easytier.cn:11010")];
+        home.peers = vec![PeerConfig::new("udp://198.51.100.10:11010")];
 
         // 3. Read-only `${ENV}` template profile (tests `${ENV}` edit lock + start/stop allowed!)
         let ro_toml = r#"# Managed via environment variables — read-only in GUI editor
@@ -376,7 +403,7 @@ latency_first = true
         let mut guest = NetworkConfig::new_temp_credential(
             "guest-temp-debug",
             guest_keys.private_key,
-            vec!["tcp://sg.public.easytier.top:11010".into()],
+            vec!["tcp://198.51.100.12:11010".into()],
         );
         guest.display_name = Some("临时访客调试".into());
 
@@ -390,4 +417,149 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&tmp, path)
         .with_context(|| format!("failed to move {} -> {}", tmp.display(), path.display()))?;
     Ok(())
+}
+
+fn resolve_default_app_base_dir(
+    env_override: Option<PathBuf>,
+    ohos_el2_base: &Path,
+    is_ohos_target: bool,
+    android_pkg_roots: &[&Path],
+    is_android_target: bool,
+    os_data_dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(custom) = env_override {
+        return custom;
+    }
+
+    let hap_files = ohos_el2_base.join("haps/entry/files");
+    if hap_files.is_dir() {
+        return hap_files.join("easytier-gui");
+    }
+    let hap_entry = ohos_el2_base.join("haps/entry");
+    if hap_entry.is_dir() && fs::create_dir_all(&hap_files).is_ok() {
+        return hap_files.join("easytier-gui");
+    }
+
+    let app_files = ohos_el2_base.join("files");
+    if app_files.is_dir() {
+        return app_files.join("easytier-gui");
+    }
+    if ohos_el2_base.is_dir() && fs::create_dir_all(&app_files).is_ok() {
+        return app_files.join("easytier-gui");
+    }
+
+    if is_ohos_target {
+        return hap_files.join("easytier-gui");
+    }
+
+    for pkg_root in android_pkg_roots {
+        let files_dir = pkg_root.join("files");
+        if files_dir.is_dir() {
+            return files_dir.join("easytier-gui");
+        }
+        if pkg_root.is_dir() && fs::create_dir_all(&files_dir).is_ok() {
+            return files_dir.join("easytier-gui");
+        }
+    }
+
+    if is_android_target {
+        if let Some(primary) = android_pkg_roots.first() {
+            return primary.join("files/easytier-gui");
+        }
+        return PathBuf::from("/data/user/0/com.eazytier.eazytier/files/easytier-gui");
+    }
+
+    os_data_dir
+        .unwrap_or_else(std::env::temp_dir)
+        .join("easytier-gui")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harmonyos_sandbox_app_dir_resolution_persists_profiles_and_state() {
+        let fake_root = std::env::temp_dir().join(format!("et-ohos-el2-{}", Uuid::new_v4()));
+        let hap_files = fake_root.join("haps/entry/files");
+        fs::create_dir_all(&hap_files).unwrap();
+
+        // 1. Prefers `/data/storage/el2/base/haps/entry/files/easytier-gui` even when `dirs::data_dir()` is None.
+        let resolved_hap = resolve_default_app_base_dir(None, &fake_root, true, &[], false, None);
+        assert_eq!(resolved_hap, hap_files.join("easytier-gui"));
+
+        let storage = ProfileStorage::new(&resolved_hap);
+        let mut cfg = NetworkConfig::new_blank("eazytier-lan");
+        cfg.network_secret = Some("eazytier-2026".into());
+        cfg.peers = vec![PeerConfig::new("tcp://192.168.3.28:11010")];
+        storage.save_profile(&cfg).unwrap();
+        let state = PersistedAppState {
+            selected_instance_id: Some(cfg.instance_id),
+            profile_order: vec![cfg.instance_id],
+            ..Default::default()
+        };
+        storage.save_state(&state).unwrap();
+
+        let reloaded_state = storage.load_state().unwrap();
+        let reloaded_profiles = storage.load_profiles(&reloaded_state).unwrap();
+        assert_eq!(reloaded_profiles.len(), 1);
+        assert_eq!(reloaded_profiles[0].network_name, "eazytier-lan");
+        assert_eq!(reloaded_profiles[0].peers[0].uri, "tcp://192.168.3.28:11010");
+
+        // 2. Falls back cleanly to `/data/storage/el2/base/files/easytier-gui` when `haps/entry` is absent.
+        let fake_app_root = std::env::temp_dir().join(format!("et-ohos-app-{}", Uuid::new_v4()));
+        let app_files = fake_app_root.join("files");
+        fs::create_dir_all(&app_files).unwrap();
+        let resolved_app =
+            resolve_default_app_base_dir(None, &fake_app_root, true, &[], false, None);
+        assert_eq!(resolved_app, app_files.join("easytier-gui"));
+
+        let _ = fs::remove_dir_all(&fake_root);
+        let _ = fs::remove_dir_all(&fake_app_root);
+    }
+
+    #[test]
+    fn android_sandbox_app_dir_resolution_persists_profiles_and_state() {
+        let missing_ohos = std::env::temp_dir().join(format!("et-no-ohos-{}", Uuid::new_v4()));
+        let fake_user0 = std::env::temp_dir().join(format!("et-and-u0-{}", Uuid::new_v4()));
+        let fake_legacy = std::env::temp_dir().join(format!("et-and-data-{}", Uuid::new_v4()));
+        fs::create_dir_all(fake_user0.join("files")).unwrap();
+
+        // 1. Prefers `/data/user/0/com.eazytier.eazytier/files/easytier-gui` when present.
+        let resolved_u0 = resolve_default_app_base_dir(
+            None,
+            &missing_ohos,
+            false,
+            &[fake_user0.as_path(), fake_legacy.as_path()],
+            true,
+            None,
+        );
+        assert_eq!(resolved_u0, fake_user0.join("files/easytier-gui"));
+
+        let storage = ProfileStorage::new(&resolved_u0);
+        let cfg = NetworkConfig::new_blank("android-mesh");
+        storage.save_profile(&cfg).unwrap();
+        let state = PersistedAppState {
+            selected_instance_id: Some(cfg.instance_id),
+            profile_order: vec![cfg.instance_id],
+            ..Default::default()
+        };
+        storage.save_state(&state).unwrap();
+        assert_eq!(storage.load_profiles(&storage.load_state().unwrap()).unwrap().len(), 1);
+
+        // 2. Falls back to `/data/data/com.eazytier.eazytier/files/easytier-gui` when user/0 is absent.
+        let _ = fs::remove_dir_all(&fake_user0);
+        fs::create_dir_all(&fake_legacy).unwrap();
+        let resolved_legacy = resolve_default_app_base_dir(
+            None,
+            &missing_ohos,
+            false,
+            &[fake_user0.as_path(), fake_legacy.as_path()],
+            true,
+            None,
+        );
+        assert_eq!(resolved_legacy, fake_legacy.join("files/easytier-gui"));
+
+        let _ = fs::remove_dir_all(&fake_legacy);
+    }
 }

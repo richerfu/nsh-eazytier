@@ -184,11 +184,25 @@ async fn main() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    let lan_ip = detect_local_subnets()
-        .into_iter()
-        .find_map(|c| {
-            let ip = c.local_ip;
-            (!ip.starts_with("127.") && !ip.starts_with("169.254.")).then_some(ip)
+    let lan_ip = args
+        .windows(2)
+        .find(|w| w[0] == "--lan-ip")
+        .map(|w| w[1].clone())
+        .or_else(|| {
+            let candidates = detect_local_subnets();
+            candidates
+                .iter()
+                .find(|c| {
+                    c.local_ip.starts_with("192.168.")
+                        && !c.label.starts_with("bridge")
+                        && !c.label.starts_with("vmenet")
+                })
+                .or_else(|| {
+                    candidates.iter().find(|c| {
+                        !c.local_ip.starts_with("127.") && !c.local_ip.starts_with("169.254.")
+                    })
+                })
+                .map(|c| c.local_ip.clone())
         })
         .unwrap_or_else(|| "192.168.1.2".to_string());
 
@@ -254,6 +268,33 @@ async fn main() -> Result<()> {
             28086,
             29086,
             true,
+        ),
+        (
+            "URI_HARMONYOS_PHONE_TUN",
+            "EasyTier 鸿蒙真机组网 (Phone)",
+            "harmonyos-aln-al00",
+            lan_ip.as_str(),
+            28086,
+            29086,
+            true,
+        ),
+        (
+            "URI_HARMONYOS_2IN1_TUN",
+            "EasyTier 鸿蒙真机组网 (2-in-1)",
+            "harmonyos-had-w24",
+            lan_ip.as_str(),
+            28088,
+            29088,
+            true,
+        ),
+        (
+            "URI_HARMONYOS_2IN1_NOTUN",
+            "EasyTier 鸿蒙用户态组网 (2-in-1)",
+            "harmonyos-had-w24",
+            lan_ip.as_str(),
+            28089,
+            29089,
+            false,
         ),
     ] {
         println!(

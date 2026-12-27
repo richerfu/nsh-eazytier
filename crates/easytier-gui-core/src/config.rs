@@ -1057,7 +1057,7 @@ impl NetworkConfig {
             ipv6_public_addr_provider: false,
             ipv6_public_addr_auto: false,
             ipv6_public_addr_prefix: None,
-            peers: vec![PeerConfig::new("tcp://public.easytier.cn:11010")],
+            peers: Vec::new(),
             hostname: None,
             proxy_networks: Vec::new(),
             enable_manual_routes: false,
@@ -1563,76 +1563,4 @@ impl ValidationReport {
     pub fn is_valid(&self) -> bool {
         self.error_count() == 0
     }
-}
-
-/// Community shared public server entry for zero-friction onboarding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommunityNode {
-    pub name: String,
-    pub uri: String,
-    pub region: String,
-    pub protocol: String,
-    pub allows_relay: bool,
-    pub version: String,
-    pub load_percent: u8,
-}
-
-/// Built-in curated EasyTier community public nodes (restoring official v1 convenience).
-pub fn community_shared_nodes() -> Vec<CommunityNode> {
-    vec![
-        CommunityNode {
-            name: "EasyTier Official Public (CN)".to_string(),
-            uri: "tcp://public.easytier.cn:11010".to_string(),
-            region: "China Mainland".to_string(),
-            protocol: "TCP".to_string(),
-            allows_relay: true,
-            version: "v2.7.2".to_string(),
-            load_percent: 38,
-        },
-        CommunityNode {
-            name: "EasyTier Public UDP (CN)".to_string(),
-            uri: "udp://public.easytier.cn:11010".to_string(),
-            region: "China Mainland".to_string(),
-            protocol: "UDP".to_string(),
-            allows_relay: true,
-            version: "v2.7.2".to_string(),
-            load_percent: 31,
-        },
-        CommunityNode {
-            name: "EasyTier Public WSS (CN)".to_string(),
-            uri: "wss://public.easytier.cn:11012".to_string(),
-            region: "China Mainland".to_string(),
-            protocol: "WSS".to_string(),
-            allows_relay: true,
-            version: "v2.7.2".to_string(),
-            load_percent: 24,
-        },
-        CommunityNode {
-            name: "EasyTier Public (Hong Kong)".to_string(),
-            uri: "tcp://hk.public.easytier.top:11010".to_string(),
-            region: "Hong Kong".to_string(),
-            protocol: "TCP".to_string(),
-            allows_relay: true,
-            version: "v2.7.2".to_string(),
-            load_percent: 45,
-        },
-        CommunityNode {
-            name: "EasyTier Public (Singapore)".to_string(),
-            uri: "tcp://sg.public.easytier.top:11010".to_string(),
-            region: "Singapore".to_string(),
-            protocol: "TCP".to_string(),
-            allows_relay: true,
-            version: "v2.7.2".to_string(),
-            load_percent: 29,
-        },
-        CommunityNode {
-            name: "EasyTier Public (US West · STUN Only)".to_string(),
-            uri: "tcp://us.public.easytier.top:11010".to_string(),
-            region: "US West".to_string(),
-            protocol: "TCP".to_string(),
-            allows_relay: false,
-            version: "v2.7.2".to_string(),
-            load_percent: 18,
-        },
-    ]
 }

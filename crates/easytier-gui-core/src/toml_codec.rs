@@ -213,6 +213,16 @@ pub fn parse_toml(raw_toml: &str) -> Result<(NetworkConfig, ConfigPermission)> {
             }
         }
     }
+    // Official EasyTier v2.7.2 normalization (`applyNetworkingMethod` / legacy `external_node`):
+    // normalize top-level `external_node` or `public_server_url` directly into `cfg.peers`.
+    for legacy_key in ["external_node", "public_server_url"] {
+        if let Some(raw_uri) = get_str(&doc, legacy_key) {
+            let uri = raw_uri.trim();
+            if !uri.is_empty() && !cfg.peers.iter().any(|p| p.uri == uri) {
+                cfg.peers.push(PeerConfig::new(uri));
+            }
+        }
+    }
 
     if let Some(listeners) = doc.get("listeners").and_then(|v| v.as_array()) {
         cfg.listeners = Some(
@@ -1253,4 +1263,37 @@ fn split_socket_addr(addr: &str) -> (String, u16) {
         return (ip.trim_matches(&['[', ']'][..]).to_string(), port);
     }
     (addr.to_string(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::share_codec::parse_cli_args;
+
+    #[test]
+    fn official_v272_blank_has_empty_peers_and_legacy_external_node_normalizes_to_peers() {
+        let blank = NetworkConfig::new_blank("official-net");
+        assert!(blank.peers.is_empty());
+
+        let legacy_toml = r#"
+instance_name = "legacy-public-server"
+dhcp = true
+external_node = "tcp://198.51.100.10:11010"
+public_server_url = "tcp://198.51.100.10:11010"
+
+[network_identity]
+network_name = "legacy-mesh"
+network_secret = "sec123"
+"#;
+        let (parsed, _) = parse_toml(legacy_toml).expect("parse legacy external_node");
+        assert_eq!(parsed.peers.len(), 1);
+        assert_eq!(parsed.peers[0].uri, "tcp://198.51.100.10:11010");
+
+        let cli_cfg = parse_cli_args(
+            "easytier-core --network-name cli-mesh -e tcp://198.51.100.20:11010 -d",
+        )
+        .expect("parse -e external-node CLI");
+        assert_eq!(cli_cfg.peers.len(), 1);
+        assert_eq!(cli_cfg.peers[0].uri, "tcp://198.51.100.20:11010");
+    }
 }

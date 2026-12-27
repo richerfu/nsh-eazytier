@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use easytier_gui_core::{SplitTunnelPolicy, TargetOsHint, parse_ipv4_inet, parse_toml};
+use easytier_gui_core::{DhcpMode, SplitTunnelPolicy, TargetOsHint, parse_ipv4_inet, parse_toml};
 use nsh_core::platform::{Idiom, NetworkKind, Os};
 use uuid::Uuid;
 
@@ -46,6 +46,13 @@ impl TargetPlatform {
 
     pub fn is_harmonyos(self) -> bool {
         matches!(self, Self::HarmonyOs { .. })
+    }
+
+    /// Returns `true` strictly on traditional desktop operating systems (`macOS`, `Windows`,
+    /// `Linux`) where background clipboard inspection does not trigger an OS paste-permission
+    /// modal (unlike HarmonyOS Phone/2-in-1, iOS 16+, and Android 13+).
+    pub fn is_desktop_os(self) -> bool {
+        matches!(self, Self::MacOs | Self::Windows | Self::Linux)
     }
 
     pub fn is_desktop_shell(self) -> bool {
@@ -344,10 +351,22 @@ pub trait PlatformBridge: Send + Sync {
     /// Requests cancellation / teardown of an in-flight or active OS VPN extension attempt.
     fn cancel_or_stop_vpn(&self, instance_id: Uuid, generation: u64) -> Result<(), String>;
 
+    /// Notifies an out-of-process OS VPN extension (e.g. HarmonyOS `:vpn`) of a physical network
+    /// bearer change (`Wi-Fi <-> Cellular`) so it soft-reconnects inside the extension process.
+    fn notify_network_roam(&self, _instance_id: Uuid, _toml_config: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Reconciles persistent `operationMarker` / lease fence on cold start.
     fn check_orphan_recovery(&self) -> OrphanRecoveryStatus;
 
-    /// Clears a residual orphan recovery fence after user confirms cleanup.
+    /// Clears local persistent orphan-fence state when the OS VPN extension confirms a live
+    /// `vpnReady` or clean `vpnStopped`/`vpnError` transition — WITHOUT posting any host teardown!
+    fn acknowledge_vpn_lifecycle_settled(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Clears a residual orphan recovery fence after user explicitly confirms cold-start cleanup.
     fn clear_orphan_fence(&self) -> Result<(), String>;
 
     /// Syncs OS-level live indicators (Desktop/2-in-1 Tray, HarmonyOS Live View, Android Tile).
@@ -391,8 +410,17 @@ pub fn create_platform_bridge(platform: TargetPlatform) -> Arc<dyn PlatformBridg
 pub(crate) fn extract_tun_bootstrap_fields(toml_config: &str) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     let Ok((cfg, _)) = parse_toml(toml_config) else {
+        map.insert("routes".into(), serde_json::Value::Array(Vec::new()));
         return map;
     };
+    map.insert(
+        "dhcp".into(),
+        serde_json::Value::Bool(cfg.dhcp == DhcpMode::Enabled),
+    );
+    map.insert(
+        "networkName".into(),
+        serde_json::Value::String(cfg.network_name.clone()),
+    );
     if let Some(ref v4) = cfg.ipv4
         && let Ok((addr, prefix)) = parse_ipv4_inet(v4)
     {
@@ -471,7 +499,7 @@ struct SingleTunState {
 }
 
 /// Enforces Single-TUN exclusivity, monotonic `generation` fencing, FIFO op serialization,
-/// and the 15-second HarmonyOS first-use VPN Pending-Promise authorization timeout.
+/// and the 60-second HarmonyOS/iOS first-use VPN Pending-Promise authorization timeout.
 pub struct SingleTunGuard {
     single_tunnel: bool,
     generation: AtomicU64,
@@ -480,7 +508,7 @@ pub struct SingleTunGuard {
 }
 
 impl SingleTunGuard {
-    pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 15;
+    pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 60;
 
     pub fn new(single_tunnel: bool) -> Self {
         Self {
@@ -603,6 +631,7 @@ pub enum WatchdogAction {
 pub struct NetworkChangeWatchdog {
     baseline: Option<NetworkKind>,
     last_trigger: Option<Instant>,
+    suppress_until: Option<Instant>,
     debounce_ms: u64,
     retry_count: u8,
     max_retries: u8,
@@ -619,6 +648,7 @@ impl NetworkChangeWatchdog {
         Self {
             baseline: None,
             last_trigger: None,
+            suppress_until: None,
             debounce_ms,
             retry_count: 0,
             max_retries,
@@ -629,6 +659,12 @@ impl NetworkChangeWatchdog {
         self.debounce_ms
     }
 
+    /// Suppresses soft-restart triggers for `duration` (e.g. `3s` while `vpn-tun` is activating)
+    /// while keeping `baseline` synchronized with the physical bearer.
+    pub fn suppress_for(&mut self, duration: Duration) {
+        self.suppress_until = Some(Instant::now() + duration);
+    }
+
     /// Processes a new `nsh_core::network().kind` sample.
     ///
     /// - First physical observation sets the baseline without triggering a spurious cold restart.
@@ -637,6 +673,12 @@ impl NetworkChangeWatchdog {
     ///   500ms route-stability debounced soft-restart.
     pub fn observe(&mut self, next: NetworkKind) -> WatchdogAction {
         if matches!(next, NetworkKind::None) {
+            if self
+                .suppress_until
+                .is_some_and(|deadline| Instant::now() < deadline)
+            {
+                return WatchdogAction::Ignore;
+            }
             self.baseline = Some(NetworkKind::None);
             return WatchdogAction::PausedOffline;
         }
@@ -645,6 +687,14 @@ impl NetworkChangeWatchdog {
             NetworkKind::Wifi | NetworkKind::Cellular | NetworkKind::Wired
         ) {
             // Ignore VPN-interface or indeterminate bearer updates to avoid restart loops.
+            return WatchdogAction::Ignore;
+        }
+
+        if self
+            .suppress_until
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            self.baseline = Some(next);
             return WatchdogAction::Ignore;
         }
 
@@ -728,5 +778,9 @@ mod tests {
         assert!(wd.consume_retry());
         assert!(wd.consume_retry());
         assert!(!wd.consume_retry());
+
+        // Grace window absorbs self-VPN activation bearer flaps without scheduling a soft restart.
+        wd.suppress_for(Duration::from_secs(3));
+        assert_eq!(wd.observe(NetworkKind::Wifi), WatchdogAction::Ignore);
     }
 }

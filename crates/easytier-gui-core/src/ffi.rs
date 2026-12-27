@@ -90,7 +90,8 @@ pub fn global_embedded_driver() -> Arc<crate::EmbeddedEasyTierDriver> {
     if let Some(ref existing) = *guard {
         return existing.clone();
     }
-    let runtime_dir = std::env::temp_dir().join("easytier-gui-ext-runtime");
+    let runtime_dir =
+        std::env::temp_dir().join(format!("easytier-gui-ext-runtime-{}", std::process::id()));
     let compact_mobile = cfg!(any(
         target_os = "ios",
         target_os = "android",
@@ -206,6 +207,37 @@ pub fn global_get_mobile_tun_config_json(instance_id: Option<Uuid>) -> Result<St
     {
         let _ = instance_id;
         Ok(serde_json::to_string(&MobileTunConfig::default())?)
+    }
+}
+
+/// Collects and serializes [`crate::model::RunningInstanceInfo`] as UTF-8 JSON for `instance_id`
+/// (or the first active instance when `instance_id` is `None`) from the global/extension
+/// [`crate::EmbeddedEasyTierDriver`].
+pub fn global_collect_info_json(instance_id: Option<Uuid>) -> Result<String> {
+    #[cfg(feature = "embedded-easytier")]
+    {
+        let driver = global_embedded_driver();
+        let info = run_async_blocking(async move {
+            match instance_id {
+                Some(id) => {
+                    let mut map = driver.collect_info(&[id]).await?;
+                    map.remove(&id)
+                        .ok_or_else(|| anyhow!("EasyTier instance {id} is not running"))
+                }
+                None => {
+                    let map = driver.collect_info(&[]).await?;
+                    map.into_values()
+                        .next()
+                        .ok_or_else(|| anyhow!("no running EasyTier instance found"))
+                }
+            }
+        })?;
+        Ok(serde_json::to_string(&info)?)
+    }
+    #[cfg(not(feature = "embedded-easytier"))]
+    {
+        let _ = instance_id;
+        anyhow::bail!("embedded-easytier feature is not enabled in this build")
     }
 }
 
@@ -395,6 +427,88 @@ pub extern "C" fn easytier_gui_register_socket_protector(
     0
 }
 
+unsafe fn write_utf8_c_buffer(bytes: &[u8], out_buf: *mut c_char, out_cap: usize) -> i32 {
+    if !out_buf.is_null() && out_cap > 0 {
+        let copy_len = bytes.len().min(out_cap - 1);
+        // SAFETY: Caller guarantees `out_buf` points to at least `out_cap` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy_len);
+            *out_buf.add(copy_len) = 0;
+        }
+    }
+    i32::try_from(bytes.len()).unwrap_or(i32::MAX)
+}
+
+/// Serializes [`crate::model::RunningInstanceInfo`] JSON for `instance_uuid_cstr` (or the active
+/// single-tunnel instance when NULL/`""`/`"*"`) from the process-local `EmbeddedEasyTierDriver`
+/// into `out_buf` (NUL-terminated when `out_cap > 0`).
+///
+/// - Returns the full UTF-8 JSON byte length (excluding NUL, `>= 0`) on success. If the returned
+///   length is `>= out_cap`, the output was truncated and callers may retry with `ret + 1` bytes.
+/// - Returns `-1` on invalid UUID string, `-2` when not running or on runtime error (inspectable
+///   via [`easytier_gui_last_error`]).
+///
+/// # Safety
+/// `instance_uuid_cstr` must be NULL or a valid NUL-terminated C string. If `out_buf` is non-NULL
+/// and `out_cap > 0`, `out_buf` must point to at least `out_cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn easytier_gui_collect_info_json(
+    instance_uuid_cstr: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    let parsed_id = match unsafe { parse_optional_uuid_cstr(instance_uuid_cstr) } {
+        Ok(id) => id,
+        Err(err) => {
+            set_last_error(err.to_string());
+            return -1;
+        }
+    };
+    match global_collect_info_json(parsed_id) {
+        Ok(json) => {
+            clear_last_error();
+            unsafe { write_utf8_c_buffer(json.as_bytes(), out_buf, out_cap) }
+        }
+        Err(err) => {
+            set_last_error(format!("{err:#}"));
+            -2
+        }
+    }
+}
+
+/// Serializes [`MobileTunConfig`] JSON (`ipv4_addr`, `ipv6_addr`, `mtu`, `routes`, `dns_servers`)
+/// for `instance_uuid_cstr` (or all running instances when NULL/`""`) into `out_buf`.
+///
+/// Returns UTF-8 byte length (`>= 0`) on success, `< 0` on error.
+///
+/// # Safety
+/// `instance_uuid_cstr` must be NULL or a valid NUL-terminated C string. If `out_buf` is non-NULL
+/// and `out_cap > 0`, `out_buf` must point to at least `out_cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn easytier_gui_get_mobile_tun_config_json(
+    instance_uuid_cstr: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    let parsed_id = match unsafe { parse_optional_uuid_cstr(instance_uuid_cstr) } {
+        Ok(id) => id,
+        Err(err) => {
+            set_last_error(err.to_string());
+            return -1;
+        }
+    };
+    match global_get_mobile_tun_config_json(parsed_id) {
+        Ok(json) => {
+            clear_last_error();
+            unsafe { write_utf8_c_buffer(json.as_bytes(), out_buf, out_cap) }
+        }
+        Err(err) => {
+            set_last_error(format!("{err:#}"));
+            -2
+        }
+    }
+}
+
 /// Copies the last FFI error string (UTF-8, NUL-terminated) into `buf` (up to `buf_len` bytes)
 /// and returns the full byte length of the error message (excluding NUL).
 ///
@@ -420,12 +534,84 @@ pub unsafe extern "C" fn easytier_gui_last_error(buf: *mut c_char, buf_len: usiz
 
 /// Forces `cdylib` linkers on Android and HarmonyOS to retain all exported C-ABI symbols.
 #[inline(never)]
-pub fn exported_ffi_symbol_table() -> [usize; 5] {
+pub fn exported_ffi_symbol_table() -> [usize; 7] {
     [
         easytier_gui_attach_tun_fd as *const () as usize,
         easytier_gui_start_instance as *const () as usize,
         easytier_gui_stop_instance as *const () as usize,
+        easytier_gui_collect_info_json as *const () as usize,
+        easytier_gui_get_mobile_tun_config_json as *const () as usize,
         easytier_gui_register_socket_protector as *const () as usize,
         easytier_gui_last_error as *const () as usize,
     ]
+}
+
+#[cfg(all(test, feature = "embedded-easytier"))]
+mod tests {
+    use std::ffi::CString;
+
+    use super::*;
+    use crate::config::DhcpMode;
+    use crate::model::RunningInstanceInfo;
+
+    #[test]
+    fn ffi_standalone_start_collect_info_json_and_stop_roundtrip() {
+        let mut cfg = NetworkConfig::new_blank("ffi-ext-test");
+        cfg.dhcp = DhcpMode::Disabled;
+        cfg.ipv4 = Some("10.199.99.1/24".to_string());
+        cfg.hostname = Some("ohos-vpn-ext".to_string());
+        cfg.flags.enable_tun = false;
+        cfg.flags.use_smoltcp = true;
+        cfg.listeners = Some(Vec::new());
+        let id = cfg.instance_id;
+        let uuid_c = CString::new(id.to_string()).unwrap();
+        let toml_c = CString::new(generate_toml(&cfg, false)).unwrap();
+
+        let start_rc =
+            unsafe { easytier_gui_start_instance(uuid_c.as_ptr(), toml_c.as_ptr(), -1) };
+        assert_eq!(start_rc, 0, "standalone FFI start_instance must succeed");
+
+        // Size-probe call (`NULL, 0`) returns positive byte length, then generous buffer read parses JSON.
+        let needed =
+            unsafe { easytier_gui_collect_info_json(uuid_c.as_ptr(), std::ptr::null_mut(), 0) };
+        assert!(needed > 20, "expected positive JSON length, got {needed}");
+
+        let mut buf = vec![0 as c_char; 65_536];
+        let mut written =
+            unsafe { easytier_gui_collect_info_json(uuid_c.as_ptr(), buf.as_mut_ptr(), buf.len()) };
+        if written > 0 && (written as usize) >= buf.len() {
+            buf.resize((written as usize) + 4096, 0);
+            written = unsafe {
+                easytier_gui_collect_info_json(uuid_c.as_ptr(), buf.as_mut_ptr(), buf.len())
+            };
+        }
+        assert!(written > 20 && (written as usize) < buf.len());
+        let raw_json = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        let parsed: RunningInstanceInfo =
+            serde_json::from_str(raw_json).expect("valid RunningInstanceInfo JSON");
+        assert_eq!(parsed.instance_id, id);
+        assert_eq!(parsed.node_info.hostname, "ohos-vpn-ext");
+        assert_eq!(
+            parsed.node_info.virtual_ipv4.as_deref(),
+            Some("10.199.99.1/24")
+        );
+
+        let mut tun_buf = vec![0 as c_char; 1024];
+        let tun_len = unsafe {
+            easytier_gui_get_mobile_tun_config_json(
+                uuid_c.as_ptr(),
+                tun_buf.as_mut_ptr(),
+                tun_buf.len(),
+            )
+        };
+        assert!(tun_len > 10);
+
+        let stop_rc = unsafe { easytier_gui_stop_instance(uuid_c.as_ptr()) };
+        assert_eq!(stop_rc, 0);
+
+        // After stop, `collect_info_json` returns `-2`.
+        let after_stop =
+            unsafe { easytier_gui_collect_info_json(uuid_c.as_ptr(), buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(after_stop, -2);
+    }
 }

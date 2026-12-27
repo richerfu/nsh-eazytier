@@ -590,10 +590,11 @@ pub fn parse_cli_args(cmdline: &str) -> Result<NetworkConfig> {
                 }
             }
             "--hostname" => cfg.hostname = Some(next_val(&mut i)?),
-            "-p" | "--peers" => {
+            "-p" | "--peers" | "-e" | "--external-node" => {
                 for uri in next_val(&mut i)?.split(',') {
-                    if !uri.trim().is_empty() {
-                        cfg.peers.push(PeerConfig::new(uri.trim()));
+                    let trimmed = uri.trim();
+                    if !trimmed.is_empty() && !cfg.peers.iter().any(|p| p.uri == trimmed) {
+                        cfg.peers.push(PeerConfig::new(trimmed));
                     }
                 }
             }
@@ -780,6 +781,8 @@ pub fn smart_import_text(raw: &str) -> Result<ImportedPayload> {
     if trimmed.starts_with("easytier-core")
         || trimmed.contains("--network-name")
         || trimmed.contains(" -p ")
+        || trimmed.contains(" -e ")
+        || trimmed.contains("--external-node")
     {
         let cfg = parse_cli_args(trimmed)?;
         let summary = format!("CLI · {}", cfg.label());
