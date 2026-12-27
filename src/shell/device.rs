@@ -14,19 +14,17 @@ use easytier_gui_core::{Language, ThemeMode};
 use nsh_base::{
     Anchor, CommandItem, ToastStackState, ToastTransitionStatus, toast, toast_stack,
 };
-use nsh_core::{keymap::When, prelude::*};
+use nsh_core::{element::desktop::title_bar as title_bar_insets, keymap::When, prelude::*};
 
 use crate::{
     pages,
     shell::{desktop, pad, phone},
-    state::{
-        AppStore, DiagnosticsSubTab, ModalKind, NavTab, PeersSubTab, ToastKind as StoreToastKind,
-    },
+    state::{AppStore, ModalKind, NavTab, PeersSubTab, ToastKind as StoreToastKind},
     ui::{
-        icons::{Icon, icon},
+        icons::{Icon, icon_reactive},
         motion,
         overlays::command_palette_dialog,
-        theme::{self, DeviceForm, Elevated, Elevation, Tone, radius},
+        theme::{self, DeviceForm, Elevated, Elevation, Tone},
     },
 };
 
@@ -105,8 +103,18 @@ pub fn device_shell(store: AppStore) -> View {
         }))
         // Global Cmd/Ctrl+K Command Palette (`520pt` top-third).
         .child(global_command_palette(store, form))
-        // Global compact non-blocking ToastStack overlay.
-        .child(store_toast_overlay(store))
+        // Global adaptive Tips overlay (Top-Center on Phone; Top-Right on Desktop/Pad).
+        // Whenever any `dialog()` or `sheet()` (`Kind::Modal`) or Preferences window is open,
+        // that modal/window hosts `store_toast_overlay` directly inside its `Kind::Modal` root
+        // so tips always render crisply ABOVE the dark scrim and modal surface.
+        .child(when(
+            move || {
+                store.active_modal.get() == ModalKind::None
+                    && !store.command_open.get()
+                    && !store.desktop_settings_open.get()
+            },
+            move || store_toast_overlay(store),
+        ))
 }
 
 fn sync_accent_tokens(store: AppStore) {
@@ -420,8 +428,8 @@ fn global_command_palette(store: AppStore, form: Memo<DeviceForm>) -> impl IntoE
                 }
                 "nav:diagnostics" => store.navigate_tab(NavTab::Diagnostics),
                 "nav:logs" => {
-                    store.diag_sub_tab.set(DiagnosticsSubTab::Logs);
-                    store.navigate_tab(NavTab::Diagnostics);
+                    let f = form.get_untracked();
+                    store.open_logs_settings(f.is_desktop(), f.is_phone());
                 }
                 "nav:settings" => open_settings_for_form(store, form),
                 "pref:privacy" => {
@@ -443,33 +451,74 @@ fn global_command_palette(store: AppStore, form: Memo<DeviceForm>) -> impl IntoE
     )
 }
 
-fn store_toast_overlay(store: AppStore) -> impl IntoElement {
+/// Adaptive non-blocking Tips overlay (`z_index(10_000)`):
+/// - **Phone (`DeviceForm::Phone`)**: Top-Center (`Anchor::TopCenter`), `safe_area().top + 10pt`,
+///   renders above open Bottom Sheets (`sheet()`).
+/// - **Desktop & Pad (`!is_phone`)**: Top-Right (`Anchor::TopRight`), clear of window chrome and
+///   centered dialogs/command palette, and also mounted inside open `dialog()` / `settings_window`
+///   layers so validation & action tips always appear crisply ABOVE dark scrims.
+pub fn store_toast_overlay(store: AppStore) -> impl IntoElement {
     let stack_state = ToastStackState::new();
-    let placement = move || {
-        if theme::detect_device_form().is_phone() {
-            Anchor::BottomCenter
-        } else {
-            Anchor::BottomRight
-        }
-    };
+    let form = computed(theme::detect_device_form);
+    let has_toasts = computed(move || !store.toasts.with(|v| v.is_empty()));
 
-    overlay()
-        .test_id("toast-overlay")
-        .inset_0()
-        .pointer_events(PointerEvents::BoxNone)
-        .p_4()
-        .pb(move || {
-            let extra = if theme::detect_device_form().is_phone() {
-                68.0
-            } else {
-                16.0
-            };
-            px(safe_area().bottom.0 + extra)
-        })
-        .items_end()
-        .justify_end()
-        .child(
+    dynamic(move || {
+        if !has_toasts.get() {
+            return view().into_element();
+        }
+        let is_phone = form.get().is_phone();
+        let placement = if is_phone {
+            Anchor::TopCenter
+        } else {
+            Anchor::TopRight
+        };
+
+        let host = overlay()
+            .test_id("toast-overlay")
+            .z_index(10_000)
+            .inset_0()
+            .pointer_events(PointerEvents::BoxNone)
+            .px_4()
+            .pt(move || {
+                let f = theme::detect_device_form();
+                let in_modal_or_prefs = store.active_modal.get() != ModalKind::None
+                    || store.command_open.get()
+                    || store.desktop_settings_open.get();
+                let top_clear = if f.is_phone() {
+                    if !in_modal_or_prefs && !store.phone_stack.with(|s| s.is_empty()) {
+                        // Sit cleanly below 48pt Phone NavStack / Editor top bar (`phone-back-btn` / `保存`)
+                        safe_area().top.0 + 52.0
+                    } else {
+                        safe_area().top.0 + 10.0
+                    }
+                } else if in_modal_or_prefs {
+                    // Clear both macOS 38pt bar and Windows/Linux/2-in-1 top-right caption controls
+                    title_bar_insets().top.0.max(44.0) + 8.0
+                } else if f.is_desktop() {
+                    // Sit cleanly below 44pt header/caption controls & Hero top-right MasterSwitch
+                    (title_bar_insets().top.0.max(44.0) + 64.0).max(108.0)
+                } else {
+                    (safe_area().top.0.max(title_bar_insets().top.0) + 64.0).max(108.0)
+                };
+                px(top_clear)
+            })
+            .justify_start();
+
+        let host = if is_phone {
+            host.items_center()
+        } else {
+            host.items_end()
+        };
+
+        let start_cls = if is_phone {
+            "opacity-0 -translate-y-2"
+        } else {
+            "opacity-0 -translate-y-1.5 translate-x-2"
+        };
+
+        host.child(
             toast_stack()
+                .test_id("top-tip-stack")
                 .placement(placement)
                 .state(stack_state)
                 .on_cancel(move || {
@@ -477,17 +526,28 @@ fn store_toast_overlay(store: AppStore) -> impl IntoElement {
                         store.dismiss_toast(last);
                     }
                 })
-                .w(move || px((window().width.0 - 32.0).clamp(220.0, 320.0)))
+                .w(move || {
+                    let max_w = if is_phone { 360.0 } else { 320.0 };
+                    px((window().width.0 - 32.0).clamp(220.0, max_w))
+                })
                 .child(each(
                     store.toasts,
                     |item| item.id,
                     move |item, _| {
-                        let kind = item.with_untracked(|t| t.kind);
-                        let (glyph, tone) = match kind {
-                            StoreToastKind::Success => (Icon::Check, Tone::Connected),
-                            StoreToastKind::Warn => (Icon::AlertTriangle, Tone::Warn),
-                            StoreToastKind::Error => (Icon::AlertCircle, Tone::Error),
-                            StoreToastKind::Info => (Icon::Info, Tone::Info),
+                        let glyph = move || match item.with(|t| t.kind) {
+                            StoreToastKind::Success => Icon::Check,
+                            StoreToastKind::Warn => Icon::AlertTriangle,
+                            StoreToastKind::Error => Icon::AlertCircle,
+                            StoreToastKind::Info => Icon::Info,
+                        };
+                        let tone_fg = move || {
+                            let tone = match item.with(|t| t.kind) {
+                                StoreToastKind::Success => Tone::Connected,
+                                StoreToastKind::Warn => Tone::Warn,
+                                StoreToastKind::Error => Tone::Error,
+                                StoreToastKind::Info => Tone::Info,
+                            };
+                            theme::tone_colors(tone).0
                         };
                         toast()
                             .transition_status(ToastTransitionStatus::Present)
@@ -499,32 +559,44 @@ fn store_toast_overlay(store: AppStore) -> impl IntoElement {
                                 store.dismiss_toast(id);
                             })
                             .w_full()
-                            .min_h(px(34.0))
-                            .px_3()
-                            .py_2()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .rounded(px(radius::INSET))
+                            .rounded(px(12.0))
+                            .border_curve(BorderCurve::Continuous)
                             .bg(theme::popover)
                             .border_1()
                             .border_color(theme::border)
                             .surface_elevation(Elevation::Toast)
                             .transition_all()
                             .duration(move || motion::transition_ms(150.0))
-                            .starting_class("opacity-0 translate-y-2")
-                            .ending_class("opacity-0 scale-95")
-                            .child(icon(glyph, 14.0, move || theme::tone_colors(tone).0))
+                            .starting_class(start_cls)
+                            .ending_class("opacity-0 -translate-y-1 scale-95")
                             .child(
-                                text(move || item.with(|t| t.message.clone()))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .number_of_lines(2)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::popover_fg),
+                                view()
+                                    .test_id("top-tip-item")
+                                    .w_full()
+                                    .min_h(px(38.0))
+                                    .px_3p5()
+                                    .py_2()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .on_press(move || {
+                                        let id = item.with_untracked(|t| t.id);
+                                        store.dismiss_toast(id);
+                                    })
+                                    .child(icon_reactive(glyph, 15.0, tone_fg))
+                                    .child(
+                                        text(move || item.with(|t| t.message.clone()))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .number_of_lines(2)
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::popover_fg),
+                                    ),
                             )
                     },
                 )),
         )
+        .into_element()
+    })
 }

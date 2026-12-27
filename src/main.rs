@@ -18,6 +18,70 @@ use nsh_platform_windows as platform;
     target_os = "macos",
     target_os = "windows"
 ))]
+const APP_ICON_FILE: &str = "icon-macos.png";
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    target_os = "windows"
+))]
+const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon/icon-macos.png");
+
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    target_os = "windows"
+))]
+fn resolve_app_icon_path() -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+
+    let rel = Path::new("assets").join("icon").join(APP_ICON_FILE);
+    if rel.is_file() {
+        return Some(rel);
+    }
+
+    let manifest_icon = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("icon")
+        .join(APP_ICON_FILE);
+    if manifest_icon.is_file() {
+        return Some(manifest_icon);
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for candidate in [
+            dir.join("assets").join("icon").join(APP_ICON_FILE),
+            dir.join("../assets").join("icon").join(APP_ICON_FILE),
+            dir.join("../Resources").join(APP_ICON_FILE),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let cache_dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("easytier-gui");
+    let cached = cache_dir.join(APP_ICON_FILE);
+    let needs_write = std::fs::metadata(&cached)
+        .map(|m| m.len() != APP_ICON_BYTES.len() as u64)
+        .unwrap_or(true);
+    if needs_write {
+        let _ = std::fs::create_dir_all(&cache_dir);
+        if std::fs::write(&cached, APP_ICON_BYTES).is_err() {
+            return None;
+        }
+    }
+    Some(cached)
+}
+
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    target_os = "windows"
+))]
 fn main() -> impl std::process::Termination {
     env_logger::init();
     platform::set_ui_sets(vec![nsh_base::registry(), easytier_gui::registry()]);
@@ -26,18 +90,26 @@ fn main() -> impl std::process::Termination {
     let options = platform::AppOptions {
         title: "EasyTier".to_owned(),
         app_id: easytier_gui::APP_ID.to_owned(),
+        icon: resolve_app_icon_path(),
         size: (1360, 840),
         keep_alive_on_close: true,
         ..Default::default()
     };
 
-    #[cfg(any(
-        target_os = "windows",
-        all(target_os = "linux", not(target_env = "ohos"))
-    ))]
+    #[cfg(target_os = "windows")]
     let options = platform::AppOptions {
         title: "EasyTier".to_owned(),
         app_id: easytier_gui::APP_ID.to_owned(),
+        icon: resolve_app_icon_path(),
+        size: (1360, 840),
+        ..Default::default()
+    };
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    let options = platform::AppOptions {
+        title: "EasyTier".to_owned(),
+        app_id: easytier_gui::APP_ID.to_owned(),
+        icon: resolve_app_icon_path(),
         size: (1360, 840),
         ..Default::default()
     };

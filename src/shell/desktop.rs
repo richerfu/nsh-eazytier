@@ -19,7 +19,7 @@
 //!   `pages::settings::desktop_preferences_content(store)` — **ZERO double-sidebars**!
 
 use easytier_gui_core::{ConnectionState, EngineDriverKind, HealthState, Language, NetworkConfig};
-use nsh_base::button;
+use nsh_base::{SheetEvent, button, dialog, sheet};
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind},
     element::desktop::{title_bar as title_bar_insets, window as desktop_window},
@@ -30,7 +30,7 @@ use nsh_core::{
 
 use crate::{
     pages,
-    state::{AppStore, ModalKind, NavTab, SettingsCategory},
+    state::{AppStore, DiagnosticsSubTab, ModalKind, NavTab, SettingsCategory},
     ui::{
         controls::{
             ButtonKind, ButtonSize, app_button_icon, hairline, icon_button, loading_spinner,
@@ -39,7 +39,7 @@ use crate::{
         icons::{Icon, icon, icon_reactive},
         motion,
         overlays::{MenuAction, styled_context_menu},
-        theme::{self, DeviceForm, Tone, font_size, radius},
+        theme::{self, DeviceForm, Elevated, Elevation, Tone, font_size, radius},
     },
 };
 
@@ -105,14 +105,15 @@ pub fn settings_window(store: AppStore) -> AnyElement {
                 .h_full()
                 .bg(theme::bg)
                 .text_color(theme::fg)
-                // Clean 38pt macOS Preferences drag chrome bar
+                // Clean 38pt Desktop Preferences drag chrome bar (respects left macOS traffic lights
+                // AND right Windows/Linux/2-in-1 native window caption controls!)
                 .child(
                     view()
                         .w_full()
                         .h(move || px(title_bar_insets().top.0.max(38.0)))
                         .flex_shrink_0()
                         .pl(move || px(title_bar_insets().left.0.max(14.0)))
-                        .pr_3()
+                        .pr(move || px(title_bar_insets().right.0 + 12.0))
                         .bg(theme::sidebar)
                         .border_b_1()
                         .border_color(theme::surface_line)
@@ -135,18 +136,25 @@ pub fn settings_window(store: AppStore) -> AnyElement {
                             .text_color(theme::fg),
                         )
                         .child(
-                            view()
-                                .window_drag(false)
-                                .child(
-                                    icon_button(
-                                        Icon::Close,
-                                        ButtonKind::Ghost,
-                                        true,
-                                        SharedString::from("Close preferences"),
-                                        move || store.close_desktop_settings(),
+                            when(
+                                move || {
+                                    title_bar_insets().left.0 <= 0.0
+                                        && title_bar_insets().right.0 <= 0.0
+                                },
+                                move || {
+                                    view().window_drag(false).child(
+                                        icon_button(
+                                            Icon::Close,
+                                            ButtonKind::Ghost,
+                                            true,
+                                            SharedString::from("Close preferences"),
+                                            move || store.close_desktop_settings(),
+                                        )
+                                        .test_id("desktop-prefs-close"),
                                     )
-                                    .test_id("desktop-prefs-close"),
-                                ),
+                                },
+                            )
+                            .otherwise(move || view().w(px(28.0)).flex_shrink_0()),
                         ),
                 )
                 .child(
@@ -156,6 +164,10 @@ pub fn settings_window(store: AppStore) -> AnyElement {
                         .min_h(px(0.0))
                         .child(pages::settings::desktop_preferences_content(store)),
                 )
+                .child(when(
+                    move || store.desktop_settings_open.get(),
+                    move || crate::shell::store_toast_overlay(store),
+                ))
         })
         .into_element()
 }
@@ -189,7 +201,8 @@ pub fn desktop_shell(store: AppStore) -> View {
         .text_color(theme::fg)
         // Left full-height Sidebar (`y=0..bottom` directly under macOS traffic lights)
         .child(desktop_sidebar(store))
-        // Right workspace starting at `y=0` with borderless `44pt` drag bar
+        // Right workspace starting at `y=0` with borderless `44pt` drag bar (100% full width —
+        // Peer Inspector mounts as an overlay Right Sheet so it NEVER squeezes layout!)
         .child(
             view()
                 .test_id("desktop-workspace")
@@ -203,21 +216,108 @@ pub fn desktop_shell(store: AppStore) -> View {
                 ))
                 .child(
                     view()
+                        .test_id("desktop-main-content")
                         .flex_1()
                         .w_full()
                         .min_h(px(0.0))
-                        .flex_row()
+                        .child(desktop_main_content(store)),
+                ),
+        )
+        // Overlay Right Slide-Over Peer Inspector Sheet (zero layout squeeze, single `×` button)
+        .child(desktop_inspector_sheet(store, show_inspector))
+        // On non-desktop OS hosts running in `DeviceForm::Desktop` (e.g. HarmonyOS 2-in-1 `HAD-W24`
+        // or wide 12.9" tablets where multi-NSWindow `settings_window` is not mounted), host the
+        // `760×560pt` 2-pane Preferences UI as a centered in-window modal dialog.
+        .child(when(
+            move || !os().is_desktop() && store.desktop_settings_open.get(),
+            move || untracked(move || desktop_settings_in_window_modal(store)),
+        ))
+}
+
+fn desktop_settings_in_window_modal(store: AppStore) -> impl IntoElement {
+    dialog()
+        .animation(if reduce_motion() {
+            ModalAnimation::None
+        } else {
+            ModalAnimation::Fade
+        })
+        .label(move || SharedString::from(store.t("nav.settings")))
+        .on_cancel(move || store.close_desktop_settings())
+        .child(
+            view()
+                .flex_1()
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(theme::scrim)
+                        .focusable(false)
+                        .on_press(move || store.close_desktop_settings()),
+                )
+                .child(
+                    view()
+                        .test_id("desktop-prefs-window")
+                        .w(move || px((window().width.0 - 32.0).clamp(320.0, 760.0)))
+                        .h(move || px((window().height.0 - 48.0).clamp(300.0, 560.0)))
+                        .rounded(px(radius::CARD))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(theme::bg)
+                        .text_color(theme::fg)
+                        .border_1()
+                        .border_color(theme::border)
+                        .surface_elevation(Elevation::Modal)
+                        .overflow_hidden()
+                        .child(
+                            view()
+                                .w_full()
+                                .h(px(40.0))
+                                .flex_shrink_0()
+                                .px_3p5()
+                                .bg(theme::sidebar)
+                                .border_b_1()
+                                .border_color(theme::surface_line)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(view().w(px(28.0)).flex_shrink_0())
+                                .child(
+                                    text(move || {
+                                        if store.language() == Language::ZhCn {
+                                            "EasyTier 偏好设置"
+                                        } else {
+                                            "EasyTier Preferences"
+                                        }
+                                    })
+                                    .number_of_lines(1)
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::fg),
+                                )
+                                .child(
+                                    icon_button(
+                                        Icon::Close,
+                                        ButtonKind::Ghost,
+                                        true,
+                                        SharedString::from("Close preferences"),
+                                        move || store.close_desktop_settings(),
+                                    )
+                                    .test_id("desktop-prefs-close"),
+                                ),
+                        )
                         .child(
                             view()
                                 .flex_1()
-                                .min_w(px(0.0))
-                                .h_full()
-                                .child(desktop_main_content(store)),
-                        )
-                        .child(when(show_inspector, move || {
-                            desktop_inspector_pane(store)
-                        })),
-                ),
+                                .w_full()
+                                .min_h(px(0.0))
+                                .child(pages::settings::desktop_preferences_content(store)),
+                        ),
+                )
+                .child(crate::shell::store_toast_overlay(store)),
         )
 }
 
@@ -389,7 +489,8 @@ fn desktop_sidebar(store: AppStore) -> View {
                             .child(
                                 view()
                                     .size(px(22.0))
-                                    .rounded(px(6.0))
+                                    .rounded(px(6.5))
+                                    .border_curve(BorderCurve::Continuous)
                                     .bg(theme::primary_tint)
                                     .items_center()
                                     .justify_center()
@@ -716,9 +817,17 @@ fn desktop_sidebar_profile_row(
     let conn_state = computed(move || store.connection_state(id));
 
     let menu_meta = computed(move || {
+        let st = conn_state.get();
+        let active_or_connecting = matches!(
+            st,
+            ConnectionState::Authorizing
+                | ConnectionState::Connecting
+                | ConnectionState::Connected { .. }
+        );
         (
             profile_sig.with(|p| p.pinned),
-            conn_state.get().is_connected(),
+            st.is_connected(),
+            active_or_connecting,
             store.language(),
         )
     });
@@ -728,7 +837,7 @@ fn desktop_sidebar_profile_row(
     let pin_tid = format!("sidebar-pin-{id}");
 
     dynamic(move || {
-        let (is_pinned, is_connected_now, lang) = menu_meta.get();
+        let (is_pinned, is_connected_now, active_or_connecting, lang) = menu_meta.get();
         let row_tid = row_tid.clone();
         let toggle_tid = toggle_tid.clone();
         let pin_tid = pin_tid.clone();
@@ -836,16 +945,23 @@ fn desktop_sidebar_profile_row(
                                 ),
                         ),
                 )
-                // Sibling 2: Quiet 24×24pt ghost play/stop icon button w/ busy lock (zero nested-button clash)
+                // Sibling 2: Quiet 24×24pt ghost play/stop icon button (tap while connecting cancels!)
                 .child(
                     button()
                         .test_id(&toggle_tid)
-                        .disabled(move || conn_state.get().is_busy())
+                        .disabled(move || {
+                            matches!(conn_state.get(), ConnectionState::Disconnecting)
+                        })
                         .busy(move || conn_state.get().is_busy())
                         .accessibility_label(move || {
                             let st = conn_state.get();
                             Some(SharedString::from(if st.is_connected() {
                                 "Disconnect network"
+                            } else if matches!(
+                                st,
+                                ConnectionState::Authorizing | ConnectionState::Connecting
+                            ) {
+                                "Cancel connecting"
                             } else {
                                 "Connect network"
                             }))
@@ -863,7 +979,7 @@ fn desktop_sidebar_profile_row(
                         .child(
                             when(
                                 move || conn_state.get().is_busy(),
-                                move || loading_spinner(12.0, theme::status_info),
+                                move || loading_spinner(12.0, theme::accent_ink),
                             )
                             .otherwise(move || {
                                 icon_reactive(
@@ -900,6 +1016,12 @@ fn desktop_sidebar_profile_row(
                         } else {
                             "Disconnect"
                         }
+                    } else if active_or_connecting {
+                        if lang == Language::ZhCn {
+                            "取消连接"
+                        } else {
+                            "Cancel Connecting"
+                        }
                     } else if lang == Language::ZhCn {
                         "连接网络"
                     } else {
@@ -914,7 +1036,7 @@ fn desktop_sidebar_profile_row(
                 .icon(Icon::Pin)
                 .separator_before(),
                 MenuAction::new(SharedString::from(store.t_untracked("action.rename")), move || {
-                    store.active_modal.set(ModalKind::RenameProfile { id });
+                    store.open_modal(ModalKind::RenameProfile { id });
                 })
                 .icon(Icon::Edit),
                 MenuAction::new(
@@ -937,7 +1059,7 @@ fn desktop_sidebar_profile_row(
                 )
                 .icon(Icon::Copy),
                 MenuAction::new(SharedString::from(store.t_untracked("action.delete")), move || {
-                    store.active_modal.set(ModalKind::DeleteConfirm { instance_id: id });
+                    store.open_modal(ModalKind::DeleteConfirm { instance_id: id });
                 })
                 .icon(Icon::Trash)
                 .destructive(true)
@@ -1016,13 +1138,14 @@ fn desktop_sidebar_footer(store: AppStore, prefs_shortcut: Memo<String>) -> impl
                     },
                 )),
         )
-        // Clickable Engine & Version Status Row (opens Preferences -> Engine)
+        // Clickable Engine & Logs Status Row (opens Preferences -> Logs & Diagnostics)
         .child(
             button()
                 .test_id("desktop-engine-status-btn")
-                .accessibility_label(SharedString::from("Engine status"))
+                .accessibility_label(SharedString::from("Engine and live logs status"))
                 .on_press(move || {
-                    store.open_desktop_settings_category(SettingsCategory::Engine);
+                    store.diag_sub_tab.set(DiagnosticsSubTab::Logs);
+                    store.open_desktop_settings_category(SettingsCategory::Logs);
                 })
                 .w_full()
                 .h(px(26.0))
@@ -1093,59 +1216,82 @@ fn desktop_main_content(store: AppStore) -> impl IntoElement {
     })
 }
 
-fn desktop_inspector_pane(store: AppStore) -> View {
-    view()
-        .test_id("desktop-inspector-pane")
-        .w(px(INSPECTOR_PANE_W))
-        .flex_shrink_0()
-        .h_full()
-        .bg(theme::card)
-        .border_l_1()
-        .border_color(theme::card_border)
+fn desktop_inspector_sheet(store: AppStore, open: Memo<bool>) -> impl IntoElement {
+    sheet()
+        .side(Placement::Right)
+        .grabber(false)
+        .close_on_escape(true)
+        .close_on_backdrop_press(true)
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &SheetEvent| {
+            if let SheetEvent::OpenChange(false, _) = ev {
+                store.inspector_peer_id.set(None);
+            }
+        })
+        .on_cancel(move || store.inspector_peer_id.set(None))
+        .backdrop_style(|s| s.bg(theme::scrim))
+        .popup_style(|s| {
+            s.w(px(INSPECTOR_PANE_W))
+                .h_full()
+                .bg(theme::popover)
+                .border_l_1()
+                .border_color(theme::border)
+                .surface_elevation(Elevation::Modal)
+        })
         .child(
             view()
-                .w_full()
-                .h(px(40.0))
-                .px_3()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(move || {
-                        if store.language() == Language::ZhCn {
-                            "节点详情"
-                        } else {
-                            "Peer Inspector"
-                        }
-                    })
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::fg),
-                )
-                .child(
-                    icon_button(
-                        Icon::Close,
-                        ButtonKind::Ghost,
-                        true,
-                        SharedString::from("Close inspector"),
-                        move || store.inspector_peer_id.set(None),
-                    )
-                    .test_id("desktop-inspector-close"),
-                ),
-        )
-        .child(hairline())
-        .child(
-            view()
+                .test_id("desktop-inspector-pane")
                 .flex_1()
-                .min_h(px(0.0))
                 .w_full()
-                .child(dynamic(move || {
-                    let pid = store.inspector_peer_id.get();
-                    untracked(move || match pid {
-                        Some(id) => pages::peers::peer_inspector_panel(store, id).into_element(),
-                        None => view().into_element(),
-                    })
-                })),
+                .h_full()
+                .child(
+                    view()
+                        .w_full()
+                        .min_h(move || px(title_bar_insets().top.0.max(44.0)))
+                        .pl_4()
+                        .pr(move || px(title_bar_insets().right.0 + 12.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(move || {
+                                if store.language() == Language::ZhCn {
+                                    "节点详情"
+                                } else {
+                                    "Peer Inspector"
+                                }
+                            })
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::fg),
+                        )
+                        .child(
+                            icon_button(
+                                Icon::Close,
+                                ButtonKind::Ghost,
+                                true,
+                                SharedString::from("Close inspector"),
+                                move || store.inspector_peer_id.set(None),
+                            )
+                            .test_id("desktop-inspector-close"),
+                        ),
+                )
+                .child(hairline())
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .child(dynamic(move || {
+                            let pid = store.inspector_peer_id.get();
+                            untracked(move || match pid {
+                                Some(id) => {
+                                    pages::peers::peer_inspector_panel(store, id).into_element()
+                                }
+                                None => view().into_element(),
+                            })
+                        })),
+                ),
         )
 }
 

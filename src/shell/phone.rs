@@ -1,9 +1,9 @@
-//! True Mobile-Native C-Side Phone shell (`w < 600pt`, `390×844` iOS 26 / HarmonyOS Next):
+//! True Mobile-Native C-Side Phone shell (`w < 600pt`, `360–420pt` HarmonyOS Next / iOS / Android):
 //! - Native grouped canvas (`theme::mobile_background`: `#f2f2f7` Light / `#0c0e12` OLED Dark)
 //!   supporting 100% borderless `20pt` continuous cards (`theme::mobile_card`)
 //! - Native `NavStack` / `NavPage` push-pop driven by `store.phone_stack`:
-//!   - Root tabs: `28pt Bold` native Large Title (`网络` + circular `34pt` soft `+` button w/
-//!     `44pt` hitSlop — transparent seamless top at rest, zero Privacy eye or clutter)
+//!   - Root tabs: Clean headerless mobile canvas below status-bar safe area (bottom `TabBar`
+//!     already indicates the active tab; `+ 新建` lives directly on `我的网络` section head)
 //!   - Pushed sub-pages (`ConnectionDetails`, `PeerDetail`, `Editor`, `ConnectorsAcl`,
 //!     `SplitTunnel`, `About`): translucent glass `NavBar` + strictly HIDES the bottom `TabBar`
 //!     and honors unsaved-draft `on_back_press` guard
@@ -100,6 +100,10 @@ fn phone_route_key(route: &PhoneRoute) -> String {
         } => format!("peer-{instance_id}-{peer_id}"),
         PhoneRoute::Editor { instance_id, page } => format!("editor-{instance_id}-{page:?}"),
         PhoneRoute::ConnectorsAcl(id) => format!("connectors-acl-{id}"),
+        PhoneRoute::SettingsAppearance => "settings-appearance".to_string(),
+        PhoneRoute::SettingsTunnel => "settings-tunnel".to_string(),
+        PhoneRoute::SettingsLogs => "settings-logs".to_string(),
+        PhoneRoute::SettingsPrivacy => "settings-privacy".to_string(),
         PhoneRoute::SplitTunnel => "split-tunnel".to_string(),
         PhoneRoute::About => "about".to_string(),
     }
@@ -132,6 +136,34 @@ fn phone_route_title(store: AppStore, route: &PhoneRoute) -> SharedString {
             PhoneEditorPage::Toml => store.t("editor.tab.toml"),
         },
         PhoneRoute::ConnectorsAcl(_) => store.t("peers.tab.connectors"),
+        PhoneRoute::SettingsAppearance => {
+            if zh {
+                "外观与语言"
+            } else {
+                "Appearance & Language"
+            }
+        }
+        PhoneRoute::SettingsTunnel => {
+            if zh {
+                "隧道与运行参数"
+            } else {
+                "Tunnel & Runtime"
+            }
+        }
+        PhoneRoute::SettingsLogs => {
+            if zh {
+                "运行日志与事件"
+            } else {
+                "Logs & Events"
+            }
+        }
+        PhoneRoute::SettingsPrivacy => {
+            if zh {
+                "隐私与数据备份"
+            } else {
+                "Privacy & Backup"
+            }
+        }
         PhoneRoute::SplitTunnel => {
             if zh {
                 "应用分流"
@@ -157,9 +189,11 @@ fn render_phone_route(store: AppStore, route: PhoneRoute) -> View {
             .flex_1()
             .w_full()
             .h_full()
+            .pt(move || px(safe_area().top.0 + 6.0))
+            .pl(move || safe_area().left)
+            .pr(move || safe_area().right)
             .bg(theme::mobile_background)
             .child(phone_harmony_live_view_pill(store))
-            .child(phone_root_header(store))
             .child(
                 view()
                     .flex_1()
@@ -217,8 +251,6 @@ fn render_phone_route(store: AppStore, route: PhoneRoute) -> View {
             .w_full()
             .h_full()
             .bg(theme::mobile_background)
-            .pt(move || safe_area().top)
-            .pb(move || safe_area().bottom)
             .child(pages::editor::editor_page(store, DeviceForm::Phone)),
 
         PhoneRoute::Editor { page, .. } => {
@@ -239,6 +271,58 @@ fn render_phone_route(store: AppStore, route: PhoneRoute) -> View {
             "phone-page-connectors-acl",
             move || SharedString::from(store.t("peers.tab.connectors")),
             pages::peers::connectors_acl_page(store),
+        ),
+
+        PhoneRoute::SettingsAppearance => phone_pushed_scaffold(
+            store,
+            "phone-page-settings-appearance",
+            move || {
+                SharedString::from(if store.language() == Language::ZhCn {
+                    "外观与语言"
+                } else {
+                    "Appearance & Language"
+                })
+            },
+            pages::settings::phone_settings_appearance_page(store),
+        ),
+
+        PhoneRoute::SettingsTunnel => phone_pushed_scaffold(
+            store,
+            "phone-page-settings-tunnel",
+            move || {
+                SharedString::from(if store.language() == Language::ZhCn {
+                    "隧道与运行参数"
+                } else {
+                    "Tunnel & Runtime"
+                })
+            },
+            pages::settings::phone_settings_tunnel_page(store),
+        ),
+
+        PhoneRoute::SettingsLogs => phone_pushed_scaffold(
+            store,
+            "phone-page-settings-logs",
+            move || {
+                SharedString::from(if store.language() == Language::ZhCn {
+                    "运行日志与事件"
+                } else {
+                    "Logs & Events"
+                })
+            },
+            pages::settings::phone_settings_logs_page(store),
+        ),
+
+        PhoneRoute::SettingsPrivacy => phone_pushed_scaffold(
+            store,
+            "phone-page-settings-privacy",
+            move || {
+                SharedString::from(if store.language() == Language::ZhCn {
+                    "隐私与数据备份"
+                } else {
+                    "Privacy & Backup"
+                })
+            },
+            pages::settings::phone_settings_privacy_page(store),
         ),
 
         PhoneRoute::SplitTunnel => phone_pushed_scaffold(
@@ -267,58 +351,6 @@ fn render_phone_route(store: AppStore, route: PhoneRoute) -> View {
             pages::settings::phone_about_page(store),
         ),
     }
-}
-
-/// Native iOS 26 / HarmonyOS Next root header:
-/// `28pt Bold` Large Title on seamless `mobile_background` + circular `34pt` soft `+` button
-/// (`44pt` touch hitSlop) on `Networks` tab only — zero borders or extra chrome at rest.
-fn phone_root_header(store: AppStore) -> View {
-    let is_networks = computed(move || store.active_tab.get() == NavTab::Networks);
-
-    view()
-        .test_id("phone-root-header")
-        .w_full()
-        .flex_shrink_0()
-        .pt(move || px(safe_area().top.0 + 10.0))
-        .pb_2()
-        .pl(move || px(safe_area().left.0 + 18.0))
-        .pr(move || px(safe_area().right.0 + 16.0))
-        .min_h(px(54.0))
-        .bg(theme::mobile_background)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            text(move || match store.active_tab.get() {
-                NavTab::Networks => store.t("nav.networks"),
-                NavTab::Peers => store.t("nav.peers"),
-                NavTab::Diagnostics => store.t("nav.diagnostics"),
-                NavTab::Settings => store.t("nav.settings"),
-            })
-            .number_of_lines(1)
-            .text_size(px(font_size::PHONE_LARGE_TITLE))
-            .font_weight(FontWeight::BOLD)
-            .letter_spacing(px(-0.45))
-            .text_color(theme::fg),
-        )
-        .child(when(is_networks, move || {
-            button()
-                .test_id("phone-header-new-btn")
-                .accessibility_label(move || Some(SharedString::from(store.t("action.new_import"))))
-                .on_press(move || store.open_new_import_modal())
-                .hit_slop(EdgeInsets::all(px(5.0)))
-                .size(px(34.0))
-                .rounded_full()
-                .bg(theme::mobile_card)
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .hover(|s| s.bg(theme::hover_wash))
-                .active(|s| s.bg(theme::press_wash).scale(motion::icon_press_scale))
-                .focus_visible(theme::focus_ring)
-                .child(icon(Icon::Plus, 18.0, theme::accent_ink))
-        }))
 }
 
 /// Standard pushed Level-2/3 mobile page with translucent glass nav bar (`‹` Back + centered title)
@@ -387,16 +419,17 @@ fn phone_pushed_scaffold(
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .pb(move || safe_area().bottom)
                 .child(body),
         )
 }
 
-/// HarmonyOS `LIVE_VIEW` compact NSH Grass-Green capsule preview pill displayed while connected.
+/// HarmonyOS `LIVE_VIEW` compact NSH Grass-Green capsule preview pill displayed while connected
+/// on non-Networks tabs (`Peers` / `Diagnostics`), avoiding duplicate Hero telemetry on `Networks`.
 fn phone_harmony_live_view_pill(store: AppStore) -> impl IntoElement {
     let show = computed(move || {
         store.platform_caps.supports_live_view
             && store.settings.get().harmony_live_view
+            && matches!(store.active_tab.get(), NavTab::Peers | NavTab::Diagnostics)
             && store
                 .runtime_states
                 .get()
@@ -443,7 +476,8 @@ fn phone_harmony_live_view_pill(store: AppStore) -> impl IntoElement {
 
         view()
             .w_full()
-            .pt(move || px(safe_area().top.0 + 4.0))
+            .pt_1()
+            .pb_1p5()
             .px_4()
             .items_center()
             .child(

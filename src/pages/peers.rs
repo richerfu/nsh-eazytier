@@ -25,9 +25,9 @@ use crate::state::{
 use crate::ui::{
     ButtonKind, ButtonSize, DeviceForm, Icon, SegmentOption, Tone, app_button, app_button_icon,
     app_input, card, empty_state_v3, filter_chip, font_size, format_bytes, format_rate_bps,
-    hairline, icon, icon_button, inset_disclosure_row, inset_group, kv_row, mask_ip, meta_chip,
-    mobile_card, mono_font, qr_code_view, radius, segmented_control, status_dot, status_pill,
-    theme,
+    hairline, icon, icon_button, inset_disclosure_row, inset_group, kv_row, loading_spinner,
+    mask_ip, meta_chip, mobile_card, mono_font, qr_code_view, radius, segmented_control,
+    status_dot, status_pill, theme,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,19 +42,119 @@ pub fn peers_page(store: AppStore, form: DeviceForm) -> View {
     let sort_key: Signal<PeerSortKey> = signal(PeerSortKey::Latency);
     let selected_wg_client: Signal<Option<String>> = signal(None);
 
-    let top_state = computed(move || {
-        let lang = store.language();
-        let active_sub = store.peers_sub_tab.get();
-        let selected_id = store.selected_id.get();
-        let running_profiles: Vec<(Uuid, String)> = store
+    let running_profiles = computed(move || -> Vec<(Uuid, String)> {
+        store
             .profiles
             .get()
             .into_iter()
             .filter(|p| store.connection_state(p.instance_id).is_connected())
             .map(|p| (p.instance_id, p.label().to_string()))
-            .collect();
-        (lang, active_sub, selected_id, running_profiles)
+            .collect()
     });
+    let has_multi_running = computed(move || running_profiles.with(|v| v.len() >= 2));
+
+    let seg_options = if form.is_phone() {
+        vec![
+            SegmentOption::new("peers", move || SharedString::from(store.t("peers.tab.peers"))),
+            SegmentOption::new("routes", move || {
+                SharedString::from(store.t("peers.tab.routes"))
+            }),
+            SegmentOption::new("portal", move || {
+                SharedString::from(store.t("peers.tab.portal"))
+            }),
+        ]
+    } else {
+        vec![
+            SegmentOption::new("peers", move || SharedString::from(store.t("peers.tab.peers"))),
+            SegmentOption::new("routes", move || {
+                SharedString::from(store.t("peers.tab.routes"))
+            }),
+            SegmentOption::new("portal", move || {
+                SharedString::from(store.t("peers.tab.portal"))
+            }),
+            SegmentOption::new("connectors", move || {
+                SharedString::from(store.t("peers.tab.connectors"))
+            }),
+        ]
+    };
+
+    let seg_ctrl = segmented_control(
+        seg_options,
+        move || {
+            SharedString::from(match store.peers_sub_tab.get() {
+                PeersSubTab::Peers => "peers",
+                PeersSubTab::Routes => "routes",
+                PeersSubTab::VpnPortal => "portal",
+                PeersSubTab::Connectors => {
+                    if form.is_phone() {
+                        "peers"
+                    } else {
+                        "connectors"
+                    }
+                }
+            })
+        },
+        form.is_phone(),
+        move |next| match next.as_str() {
+            "peers" => store.peers_sub_tab.set(PeersSubTab::Peers),
+            "routes" => store.peers_sub_tab.set(PeersSubTab::Routes),
+            "portal" => store.peers_sub_tab.set(PeersSubTab::VpnPortal),
+            "connectors" => store.peers_sub_tab.set(PeersSubTab::Connectors),
+            _ => {}
+        },
+    );
+
+    let running_switcher = when(has_multi_running, move || {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .flex_wrap()
+            .child(each(
+                move || running_profiles.get(),
+                |(rid, _)| *rid,
+                move |item_sig, _| {
+                    let rid = item_sig.with_untracked(|(id, _)| *id);
+                    filter_chip(
+                        move || SharedString::from(item_sig.with(|(_, lbl)| lbl.clone())),
+                        move || store.selected_id.get() == Some(rid),
+                        Some(Tone::Connected),
+                        move || store.select_profile(rid),
+                    )
+                },
+            ))
+    });
+
+    let top_bar_el = if form.is_desktop() {
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .child(
+                view()
+                    .w_full()
+                    .min_h(px(40.0))
+                    .px_6()
+                    .py_1p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(seg_ctrl)
+                    .child(running_switcher),
+            )
+            .child(hairline())
+    } else {
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(form.page_padding_x()))
+            .pt(px(if form.is_phone() { 8.0 } else { 16.0 }))
+            .pb_3()
+            .gap_2p5()
+            .child(running_switcher)
+            .child(seg_ctrl)
+    };
 
     let body_route = computed(move || {
         (
@@ -75,106 +175,7 @@ pub fn peers_page(store: AppStore, form: DeviceForm) -> View {
                 theme::transparent()
             }
         })
-        .child(dynamic(move || {
-            let (_lang, active_sub, selected_id, running_profiles) = top_state.get();
-
-            untracked(move || {
-                let seg_options = if form.is_phone() {
-                    vec![
-                        SegmentOption::new("peers", store.t("peers.tab.peers")),
-                        SegmentOption::new("routes", store.t("peers.tab.routes")),
-                        SegmentOption::new("portal", store.t("peers.tab.portal")),
-                    ]
-                } else {
-                    vec![
-                        SegmentOption::new("peers", store.t("peers.tab.peers")),
-                        SegmentOption::new("routes", store.t("peers.tab.routes")),
-                        SegmentOption::new("portal", store.t("peers.tab.portal")),
-                        SegmentOption::new("connectors", store.t("peers.tab.connectors")),
-                    ]
-                };
-                let active_seg_id = match active_sub {
-                    PeersSubTab::Peers => "peers",
-                    PeersSubTab::Routes => "routes",
-                    PeersSubTab::VpnPortal => "portal",
-                    PeersSubTab::Connectors => {
-                        if form.is_phone() {
-                            "peers"
-                        } else {
-                            "connectors"
-                        }
-                    }
-                };
-
-                let seg_ctrl = segmented_control(
-                    seg_options,
-                    SharedString::from(active_seg_id),
-                    form.is_phone(),
-                    move |next| match next.as_str() {
-                        "peers" => store.peers_sub_tab.set(PeersSubTab::Peers),
-                        "routes" => store.peers_sub_tab.set(PeersSubTab::Routes),
-                        "portal" => store.peers_sub_tab.set(PeersSubTab::VpnPortal),
-                        "connectors" => store.peers_sub_tab.set(PeersSubTab::Connectors),
-                        _ => {}
-                    },
-                );
-
-                // Desktop uses a flush 36pt integrated toolbar; Phone/Pad use clean breathing header
-                if form.is_desktop() {
-                    let mut bar = view()
-                        .w_full()
-                        .min_h(px(40.0))
-                        .px_6()
-                        .py_1p5()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .flex_wrap()
-                        .gap_3()
-                        .child(seg_ctrl);
-
-                    if running_profiles.len() >= 2 {
-                        let mut switcher = view().flex_row().items_center().gap_1p5().flex_wrap();
-                        for (rid, label) in running_profiles {
-                            let is_cur = selected_id == Some(rid);
-                            switcher = switcher.child(filter_chip(
-                                SharedString::from(label),
-                                is_cur,
-                                Some(Tone::Connected),
-                                move || store.select_profile(rid),
-                            ));
-                        }
-                        bar = bar.child(switcher);
-                    }
-
-                    view().w_full().flex_shrink_0().child(bar).child(hairline())
-                } else {
-                    let mut bar = view()
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(form.page_padding_x()))
-                        .pt(px(if form.is_phone() { 8.0 } else { 16.0 }))
-                        .pb_3()
-                        .gap_2p5();
-
-                    if running_profiles.len() >= 2 {
-                        let mut switcher = view().flex_row().items_center().gap_1p5().flex_wrap();
-                        for (rid, label) in running_profiles {
-                            let is_cur = selected_id == Some(rid);
-                            switcher = switcher.child(filter_chip(
-                                SharedString::from(label),
-                                is_cur,
-                                Some(Tone::Connected),
-                                move || store.select_profile(rid),
-                            ));
-                        }
-                        bar = bar.child(switcher);
-                    }
-                    bar.child(seg_ctrl)
-                }
-                .into_element()
-            })
-        }))
+        .child(top_bar_el)
         .child(
             scroll().flex_1().min_h(px(0.0)).w_full().child(
                 view()
@@ -200,13 +201,7 @@ pub fn peers_page(store: AppStore, form: DeviceForm) -> View {
                             0.0
                         })
                     })
-                    .pb(move || {
-                        px(if form.is_phone() {
-                            safe_area().bottom.0 + 78.0
-                        } else {
-                            24.0
-                        })
-                    })
+                    .pb(px(24.0))
                     .child(dynamic(move || {
                         let (selected_id, active_sub, lang) = body_route.get();
                         let is_zh = lang == Language::ZhCn;
@@ -398,14 +393,7 @@ pub fn peer_inspector_panel(store: AppStore, peer_id: u32) -> View {
                                         true,
                                     )),
                             ),
-                    )
-                    .child(icon_button(
-                        Icon::Close,
-                        ButtonKind::Ghost,
-                        true,
-                        SharedString::from("Close inspector"),
-                        move || store.inspector_peer_id.set(None),
-                    ));
+                    );
 
                 let actions_row = view()
                     .w_full()
@@ -454,7 +442,8 @@ pub fn peer_inspector_panel(store: AppStore, peer_id: u32) -> View {
                                 .unwrap_or_default();
                             store.log_search.set(host);
                             store.diag_sub_tab.set(DiagnosticsSubTab::Logs);
-                            store.navigate_tab(NavTab::Diagnostics);
+                            let f = theme::detect_device_form();
+                            store.open_logs_settings(f.is_desktop(), f.is_phone());
                         },
                     ));
 
@@ -725,6 +714,13 @@ pub fn peer_inspector_panel(store: AppStore, peer_id: u32) -> View {
                 view()
                     .w_full()
                     .p_4()
+                    .pb(move || {
+                        px(if is_phone {
+                            safe_area().bottom.0 + 24.0
+                        } else {
+                            16.0
+                        })
+                    })
                     .gap_3()
                     .child(header)
                     .child(actions_row)
@@ -743,6 +739,7 @@ pub fn peer_inspector_panel(store: AppStore, peer_id: u32) -> View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PeersTabMode {
     Stopped,
+    Connecting,
     Standalone,
     Active,
 }
@@ -755,11 +752,15 @@ fn render_peers_tab(
     is_zh: bool,
 ) -> View {
     let tab_mode = computed(move || {
-        if !store.connection_state(id).is_connected() {
+        let st = store.connection_state(id);
+        if st.is_busy() {
+            return PeersTabMode::Connecting;
+        }
+        if !st.is_connected() {
             return PeersTabMode::Stopped;
         }
         let Some(info) = store.running_info(id) else {
-            return PeersTabMode::Stopped;
+            return PeersTabMode::Connecting;
         };
         let has_filter =
             !store.peer_search.get().is_empty() || store.peer_filter.get() != PeerFilter::All;
@@ -778,26 +779,64 @@ fn render_peers_tab(
     view().w_full().child(dynamic(move || {
         let mode = tab_mode.get();
         untracked(move || match mode {
-            PeersTabMode::Stopped => {
-                let net_name = store
-                    .profile_by_id(id)
-                    .map(|p| p.label().to_string())
-                    .unwrap_or_default();
-                let connect_lbl = if is_zh {
-                    format!("连接 {net_name}")
+            PeersTabMode::Connecting => {
+                let spinner_box = view()
+                    .test_id("peers-connecting-spinner")
+                    .w_full()
+                    .py_8()
+                    .px_4()
+                    .items_center()
+                    .justify_center()
+                    .gap_2p5()
+                    .child(loading_spinner(22.0, theme::status_info))
+                    .child(
+                        text(move || {
+                            if store.language() == Language::ZhCn {
+                                "正在建立隧道并握手对端节点…"
+                            } else {
+                                "Establishing tunnel & handshaking with peers…"
+                            }
+                        })
+                        .text_size(px(font_size::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::fg),
+                    )
+                    .child(
+                        text(move || store.connection_state(id).label(store.language()))
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(theme::muted_fg),
+                    );
+                if form.is_desktop() {
+                    view()
+                        .w_full()
+                        .p_6()
+                        .child(card().child(spinner_box))
+                        .into_element()
                 } else {
-                    format!("Connect {net_name}")
-                };
+                    wrap_empty_surface(form, spinner_box).into_element()
+                }
+            }
+            PeersTabMode::Stopped => {
                 let empty = empty_state_v3(
                     Icon::Peers,
-                    SharedString::from(store.t("empty.peers.stopped")),
-                    SharedString::from(store.t("empty.peers.stopped_desc")),
+                    move || SharedString::from(store.t("empty.peers.stopped")),
+                    move || SharedString::from(store.t("empty.peers.stopped_desc")),
                     Some(
                         app_button_icon(
                             ButtonKind::Primary,
                             ButtonSize::Md,
                             Icon::Play,
-                            SharedString::from(connect_lbl),
+                            move || {
+                                let net_name = store
+                                    .profile_by_id(id)
+                                    .map(|p| p.label().to_string())
+                                    .unwrap_or_default();
+                                SharedString::from(if store.language() == Language::ZhCn {
+                                    format!("连接 {net_name}")
+                                } else {
+                                    format!("Connect {net_name}")
+                                })
+                            },
                             move || store.connect_network(id),
                         )
                         .into_element(),
@@ -806,7 +845,7 @@ fn render_peers_tab(
                         app_button(
                             ButtonKind::Default,
                             ButtonSize::Md,
-                            SharedString::from(store.t("action.edit_config")),
+                            move || SharedString::from(store.t("action.edit_config")),
                             move || store.open_editor(id, form.is_phone()),
                         )
                         .into_element(),
@@ -824,19 +863,53 @@ fn render_peers_tab(
                     return view().into_element();
                 };
                 let masked = store.is_privacy_masked();
+                let has_bootstrap = computed(move || {
+                    store
+                        .profile_by_id(id)
+                        .is_some_and(|p| !p.peers.is_empty())
+                });
+                let discovery_banner = when(has_bootstrap, move || {
+                    view()
+                        .test_id("peers-discovery-banner")
+                        .w_full()
+                        .px_3p5()
+                        .py_2p5()
+                        .rounded(px(radius::INSET))
+                        .bg(theme::status_info_tint)
+                        .border_1()
+                        .border_color(theme::status_info)
+                        .flex_row()
+                        .items_center()
+                        .gap_2p5()
+                        .child(loading_spinner(14.0, theme::status_info))
+                        .child(
+                            text(move || {
+                                if store.language() == Language::ZhCn {
+                                    "已连接初始节点，正在发现使用相同网络名称与密钥的对端设备…"
+                                } else {
+                                    "Connected to bootstrap peer — discovering mesh peers with matching credentials…"
+                                }
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(font_size::CAPTION))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::fg),
+                        )
+                });
                 let local_strip = render_local_node_summary_strip(store, &info, form, masked, is_zh);
                 let standalone_empty = wrap_empty_surface(
                     form,
                     empty_state_v3(
                         Icon::Peers,
-                        SharedString::from(store.t("empty.peers.none")),
-                        SharedString::from(store.t("empty.peers.none_desc")),
+                        move || SharedString::from(store.t("empty.peers.none")),
+                        move || SharedString::from(store.t("empty.peers.none_desc")),
                         Some(
                             app_button_icon(
                                 ButtonKind::Primary,
                                 ButtonSize::Md,
                                 Icon::QrCode,
-                                SharedString::from(store.t("action.share")),
+                                move || SharedString::from(store.t("action.share")),
                                 move || store.open_share_modal(id),
                             )
                             .into_element(),
@@ -845,7 +918,7 @@ fn render_peers_tab(
                             app_button(
                                 ButtonKind::Default,
                                 ButtonSize::Md,
-                                SharedString::from(store.t("action.edit_bootstrap_peers")),
+                                move || SharedString::from(store.t("action.edit_bootstrap_peers")),
                                 move || {
                                     store.open_editor_on_tab(
                                         id,
@@ -865,6 +938,7 @@ fn render_peers_tab(
                         .w_full()
                         .p_6()
                         .gap_4()
+                        .child(discovery_banner)
                         .child(local_strip)
                         .child(standalone_empty)
                         .into_element()
@@ -872,6 +946,7 @@ fn render_peers_tab(
                     view()
                         .w_full()
                         .gap_4()
+                        .child(discovery_banner)
                         .child(local_strip)
                         .child(standalone_empty)
                         .into_element()
@@ -880,41 +955,52 @@ fn render_peers_tab(
             PeersTabMode::Active => {
                 // Persistently mounted toolbar: search_input & filter_chips NEVER remount on
                 // keystrokes, filter clicks, or 1-second telemetry ticks!
-                let filter_chips = view()
-                    .flex_row()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .child(filter_chip(
-                        SharedString::from(store.t("peers.filter.all")),
-                        move || store.peer_filter.get() == PeerFilter::All,
-                        None,
-                        move || store.peer_filter.set(PeerFilter::All),
-                    ))
-                    .child(filter_chip(
-                        SharedString::from(store.t("peers.filter.p2p")),
-                        move || store.peer_filter.get() == PeerFilter::P2p,
-                        Some(Tone::Connected),
-                        move || store.peer_filter.set(PeerFilter::P2p),
-                    ))
-                    .child(filter_chip(
-                        SharedString::from(store.t("peers.filter.relay")),
-                        move || store.peer_filter.get() == PeerFilter::Relay,
-                        Some(Tone::Relay),
-                        move || store.peer_filter.set(PeerFilter::Relay),
-                    ))
-                    .child(filter_chip(
-                        SharedString::from(store.t("peers.filter.server")),
-                        move || store.peer_filter.get() == PeerFilter::Server,
-                        Some(Tone::Info),
-                        move || store.peer_filter.set(PeerFilter::Server),
-                    ))
-                    .child(filter_chip(
-                        SharedString::from(store.t("peers.filter.high_loss")),
-                        move || store.peer_filter.get() == PeerFilter::HighLoss,
-                        Some(Tone::Error),
-                        move || store.peer_filter.set(PeerFilter::HighLoss),
-                    ));
+                let chips_row = if form.is_phone() {
+                    view().flex_row().items_center().gap_1p5()
+                } else {
+                    view().flex_row().items_center().flex_wrap().gap_1p5()
+                }
+                .child(filter_chip(
+                    SharedString::from(store.t("peers.filter.all")),
+                    move || store.peer_filter.get() == PeerFilter::All,
+                    None,
+                    move || store.peer_filter.set(PeerFilter::All),
+                ))
+                .child(filter_chip(
+                    SharedString::from(store.t("peers.filter.p2p")),
+                    move || store.peer_filter.get() == PeerFilter::P2p,
+                    Some(Tone::Connected),
+                    move || store.peer_filter.set(PeerFilter::P2p),
+                ))
+                .child(filter_chip(
+                    SharedString::from(store.t("peers.filter.relay")),
+                    move || store.peer_filter.get() == PeerFilter::Relay,
+                    Some(Tone::Relay),
+                    move || store.peer_filter.set(PeerFilter::Relay),
+                ))
+                .child(filter_chip(
+                    SharedString::from(store.t("peers.filter.server")),
+                    move || store.peer_filter.get() == PeerFilter::Server,
+                    Some(Tone::Info),
+                    move || store.peer_filter.set(PeerFilter::Server),
+                ))
+                .child(filter_chip(
+                    SharedString::from(store.t("peers.filter.high_loss")),
+                    move || store.peer_filter.get() == PeerFilter::HighLoss,
+                    Some(Tone::Error),
+                    move || store.peer_filter.set(PeerFilter::HighLoss),
+                ));
+
+                let filter_chips: AnyElement = if form.is_phone() {
+                    scroll()
+                        .horizontal()
+                        .scrollbar(false)
+                        .w_full()
+                        .child(chips_row)
+                        .into_element()
+                } else {
+                    chips_row.into_element()
+                };
 
                 let search_input = app_input(
                     move || SharedString::from(store.peer_search.get()),
@@ -1942,7 +2028,7 @@ fn render_vpn_portal_tab(
                             ButtonSize::Sm,
                             Icon::Plus,
                             SharedString::from(store.t("action.add_client")),
-                            move || store.active_modal.set(ModalKind::AddWgClient { instance_id: id }),
+                            move || store.open_modal(ModalKind::AddWgClient { instance_id: id }),
                         )),
                 )
                 .child(
@@ -2113,7 +2199,7 @@ fn render_vpn_portal_tab(
                                                             true,
                                                             SharedString::from("Show QR & .conf"),
                                                             move || {
-                                                                store.active_modal.set(
+                                                                store.open_modal(
                                                                     ModalKind::WgClientQr {
                                                                         instance_id: id,
                                                                         client_name: cname_qr_inner
@@ -2192,9 +2278,7 @@ fn render_vpn_portal_tab(
                                     Icon::Plus,
                                     SharedString::from(store.t("empty.portal.add_first")),
                                     move || {
-                                        store
-                                            .active_modal
-                                            .set(ModalKind::AddWgClient { instance_id: id })
+                                        store.open_modal(ModalKind::AddWgClient { instance_id: id })
                                     },
                                 )
                                 .into_element(),

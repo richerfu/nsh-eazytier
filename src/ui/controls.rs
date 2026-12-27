@@ -278,6 +278,75 @@ pub fn app_button_icon(
         )
 }
 
+/// Async action NSH button with animated [`loading_spinner`], double-press lock (`disabled` + `busy`),
+/// and live transitional label while `loading` evaluates to `true`.
+pub fn app_button_loading(
+    kind: ButtonKind,
+    size: ButtonSize,
+    glyph: Option<Icon>,
+    loading: impl IntoReactive<bool>,
+    idle_label: impl IntoReactive<SharedString>,
+    loading_label: impl IntoReactive<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    let load_rx = loading.into_reactive();
+    let idle_rx = idle_label.into_reactive();
+    let busy_lbl_rx = loading_label.into_reactive();
+    let dims = move || button_dims(size, theme::detect_device_form());
+    let icon_pt = button_dims(size, DeviceForm::Desktop).icon;
+
+    let load_dis = load_rx.clone();
+    let load_busy = load_rx.clone();
+    let load_icon = load_rx.clone();
+    let load_txt = load_rx;
+
+    let lead: AnyElement = if let Some(g) = glyph {
+        when(
+            move || load_icon.get(),
+            move || loading_spinner(icon_pt, move || button_ink(kind)),
+        )
+        .otherwise(move || icon(g, icon_pt, move || button_ink(kind)))
+        .into_element()
+    } else {
+        when(
+            move || load_icon.get(),
+            move || loading_spinner(icon_pt, move || button_ink(kind)),
+        )
+        .into_element()
+    };
+
+    style_button_surface(button(), kind)
+        .disabled(move || load_dis.get())
+        .busy(move || load_busy.get())
+        .on_press(on_press)
+        .hit_slop(move || {
+            let f = theme::detect_device_form();
+            touch_slop(button_dims(size, f).height, f)
+        })
+        .min_h(move || px(dims().height))
+        .px(move || px(dims().pad_x))
+        .rounded(move || px(dims().corner))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(move || px(dims().gap))
+        .flex_shrink_0()
+        .child(lead)
+        .child(
+            text(move || {
+                if load_txt.get() {
+                    busy_lbl_rx.get()
+                } else {
+                    idle_rx.get()
+                }
+            })
+            .number_of_lines(1)
+            .text_size(move || px(dims().font))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || button_ink(kind)),
+        )
+}
+
 /// Icon-only NSH button (`28×28` or compact `24×24` Desktop; `32–34pt` + `hit_slop` -> `44pt` Touch).
 pub fn icon_button(
     glyph: impl IntoReactive<Icon>,
@@ -352,26 +421,31 @@ pub fn mobile_pill_cta(
 /// - Desktop: `44×24pt` (`knob 20pt`, `travel 20pt`)
 /// - Tablet / Pad: `48×28pt` (`knob 24pt`, `travel 20pt`, vertical `hit_slop 8pt` -> `44pt`)
 /// - Phone: `52×30pt` (`knob 26pt`, `travel 22pt`, vertical `hit_slop 7pt` -> `44pt`)
-/// - ON track: **NSH Grass-Green [`theme::primary()`] + [`theme::primary_border()`]** with
-///   pure white `knobOn` (`switch_thumb_white` + `switch_knob_on_border`)
-/// - Busy state: locks input (`disabled`), displays live transition label & spinner ring.
+/// - ON / Connecting track: **NSH Grass-Green [`theme::primary()`] + [`theme::primary_border()`]**
+///   (`0.82` alpha while `spinning && visual_on`, `1.0` when `Connected`) with pure white
+///   `knobOn` (`switch_thumb_white` + `switch_knob_on_border`).
+/// - Transition state (`Authorizing | Connecting | Disconnecting`): renders an animated
+///   circular [`loading_spinner`] centered directly inside the white circular thumb!
+///   Input remains enabled during `Authorizing | Connecting` (`locked == false`) so tapping
+///   the switch cancels the in-flight connection attempt immediately (`locked == true` only
+///   while `Disconnecting`).
 pub fn master_switch(
-    checked: impl IntoReactive<bool>,
-    busy: impl IntoReactive<bool>,
-    status_text: impl IntoReactive<SharedString>,
+    visual_on: impl IntoReactive<bool>,
+    spinning: impl IntoReactive<bool>,
+    locked: impl IntoReactive<bool>,
     a11y_label: impl IntoReactive<SharedString>,
     on_toggle: impl Fn(bool) + 'static,
 ) -> View {
-    let checked_rx = checked.into_reactive();
-    let busy_rx = busy.into_reactive();
-    let status_rx = status_text.into_reactive();
+    let on_rx = visual_on.into_reactive();
+    let spin_rx = spinning.into_reactive();
+    let lock_rx = locked.into_reactive();
     let label_rx = a11y_label.into_reactive();
 
-    let checked_for_track = checked_rx.clone();
-    let busy_for_track = busy_rx.clone();
-    let checked_for_thumb = checked_rx.clone();
-    let busy_for_label = busy_rx.clone();
-    let checked_for_label = checked_rx.clone();
+    let on_for_track = on_rx.clone();
+    let spin_for_track = spin_rx.clone();
+    let on_for_thumb = on_rx.clone();
+    let spin_for_slot = spin_rx;
+    let on_for_slot = on_rx.clone();
 
     let geom = || match theme::detect_device_form() {
         DeviceForm::Desktop => (44.0_f32, 24.0_f32, 20.0_f32, 20.0_f32, 0.0_f32),
@@ -382,34 +456,12 @@ pub fn master_switch(
     view()
         .flex_row()
         .items_center()
-        .gap_2()
         .flex_shrink_0()
-        .child(when(
-            {
-                let b = busy_rx.clone();
-                move || b.get()
-            },
-            move || loading_spinner(13.0, theme::status_info),
-        ))
-        .child(
-            text(move || status_rx.get())
-                .number_of_lines(1)
-                .text_size(px(font_size::CAPTION))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if busy_for_label.get() {
-                        theme::status_info()
-                    } else if checked_for_label.get() {
-                        theme::status_connected()
-                    } else {
-                        theme::muted_fg()
-                    }
-                }),
-        )
         .child(
             switch()
-                .checked(move || checked_rx.get())
-                .disabled(move || busy_rx.get())
+                .test_id("master-switch")
+                .checked(move || on_rx.get())
+                .disabled(move || lock_rx.get())
                 .accessibility_label(move || Some(label_rx.get()))
                 .hit_slop(move || {
                     let v = geom().4;
@@ -428,26 +480,24 @@ pub fn master_switch(
                 .focus_visible(theme::focus_ring)
                 .disabled_style(|s| s.opacity(0.65))
                 .track_style(move |s| {
-                    let busy_bg = busy_for_track.clone();
-                    let checked_bg = checked_for_track.clone();
+                    let spin_bg = spin_for_track.clone();
+                    let on_bg = on_for_track.clone();
                     s.w(move || px(geom().0))
                         .h(move || px(geom().1))
                         .p(px(1.0))
                         .rounded_full()
                         .border_1()
                         .bg(move || {
-                            if busy_bg.get() {
-                                theme::status_info_tint()
-                            } else if checked_bg.get() {
+                            if spin_bg.get() && on_bg.get() {
+                                theme::color_with_alpha(theme::primary(), 0.82)
+                            } else if on_bg.get() {
                                 theme::primary()
                             } else {
                                 theme::surface_inset()
                             }
                         })
                         .border_color(move || {
-                            if busy_for_track.get() {
-                                theme::status_info()
-                            } else if checked_for_track.get() {
+                            if on_for_track.get() {
                                 theme::primary_border()
                             } else {
                                 theme::input()
@@ -457,13 +507,15 @@ pub fn master_switch(
                         .duration(move || motion::transition_ms(150.0))
                 })
                 .thumb_style(move |s| {
-                    let checked_border = checked_for_thumb.clone();
+                    let on_border = on_for_thumb.clone();
                     s.size(move || px(geom().2))
+                        .items_center()
+                        .justify_center()
                         .rounded_full()
                         .bg(theme::switch_thumb_white)
                         .border_1()
                         .border_color(move || {
-                            if checked_border.get() {
+                            if on_border.get() {
                                 theme::switch_knob_on_border()
                             } else {
                                 theme::border()
@@ -473,14 +525,32 @@ pub fn master_switch(
                         .transition_transform()
                         .duration(move || motion::transition_ms(160.0))
                         .translate_x(move || {
-                            if checked_for_thumb.get() {
+                            if on_for_thumb.get() {
                                 px(geom().3)
                             } else {
                                 px(0.0)
                             }
                         })
                         .group_active(|s| s.scale_x(motion::switch_stretch_x))
-                }),
+                })
+                .thumb(when(
+                    move || spin_for_slot.get(),
+                    move || {
+                        let spinner_pt = if theme::detect_device_form().is_desktop() {
+                            11.5
+                        } else {
+                            13.0
+                        };
+                        let on_spin = on_for_slot.clone();
+                        loading_spinner(spinner_pt, move || {
+                            if on_spin.get() {
+                                theme::accent_ink()
+                            } else {
+                                theme::muted_fg()
+                            }
+                        })
+                    },
+                )),
         )
 }
 
@@ -770,30 +840,39 @@ pub fn radio_profile_row(
     subtitle: impl IntoReactive<SharedString>,
     status_tone: impl IntoReactive<Tone>,
     selected: impl IntoReactive<bool>,
-    trailing_badge: Option<SharedString>,
+    trailing_badge: impl IntoReactive<Option<SharedString>>,
     on_select: impl Fn() + 'static,
 ) -> ButtonElement {
     let title_rx = title.into_reactive();
     let sub_rx = subtitle.into_reactive();
     let tone_rx = status_tone.into_reactive();
     let sel_rx = selected.into_reactive();
+    let badge_rx = trailing_badge.into_reactive();
+    let badge_show = badge_rx.clone();
+    let badge_txt = badge_rx;
     let sel_for_bg = sel_rx.clone();
     let sel_for_check = sel_rx.clone();
     let sel_for_weight = sel_rx.clone();
 
-    let mut right = view().flex_row().items_center().gap_2().flex_shrink_0();
-    if let Some(badge) = trailing_badge {
-        right = right.child(
-            text(badge)
-                .text_size(px(font_size::MICRO))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::muted_fg),
-        );
-    }
-    right = right.child(when(
-        move || sel_for_check.get(),
-        move || icon(Icon::Check, 16.0, theme::accent_ink),
-    ));
+    let right = view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_shrink_0()
+        .child(when(
+            move || badge_show.get().is_some(),
+            move || {
+                let bt = badge_txt.clone();
+                text(move || bt.get().unwrap_or_default())
+                    .text_size(px(font_size::MICRO))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::muted_fg)
+            },
+        ))
+        .child(when(
+            move || sel_for_check.get(),
+            move || icon(Icon::Check, 16.0, theme::accent_ink),
+        ));
 
     button()
         .role(Some(AccessibilityRole::Radio))
@@ -866,7 +945,8 @@ pub fn radio_profile_row(
 // 4. Inputs, Selects, Segmented Control & Filter Chips (§2.6.1)
 // ---------------------------------------------------------------------------
 
-/// Styled single-line NSH `Input` (`28–30pt` Desktop / `36pt` Touch, `6–7px` radius).
+/// Styled single-line NSH `Input` (`28–30pt` Desktop / `38pt` Touch, recessed inset fill +
+/// crisp visible border + readable medium-muted placeholder so empty inputs are unmistakable).
 pub fn app_input(
     value: impl IntoReactive<SharedString>,
     placeholder: impl IntoReactive<SharedString>,
@@ -874,9 +954,32 @@ pub fn app_input(
     monospace: bool,
     on_change: impl Fn(String) + 'static,
 ) -> Input {
+    app_validated_input(
+        value,
+        placeholder,
+        disabled,
+        monospace,
+        None::<SharedString>,
+        on_change,
+    )
+}
+
+/// Validated single-line NSH `Input` rendering a crimson danger border & subtle crimson tint
+/// whenever `error` evaluates to `Some(...)`.
+pub fn app_validated_input(
+    value: impl IntoReactive<SharedString>,
+    placeholder: impl IntoReactive<SharedString>,
+    disabled: impl IntoReactive<bool>,
+    monospace: bool,
+    error: impl IntoReactive<Option<SharedString>>,
+    on_change: impl Fn(String) + 'static,
+) -> Input {
     let value_rx = value.into_reactive();
     let ph_rx = placeholder.into_reactive();
     let dis_rx = disabled.into_reactive();
+    let err_rx = error.into_reactive();
+    let err_bg = err_rx.clone();
+    let err_border = err_rx;
 
     let inp = input()
         .value(move || value_rx.get().as_str().to_owned())
@@ -887,14 +990,14 @@ pub fn app_input(
         .min_w(px(0.0))
         .h(move || {
             px(if theme::detect_device_form().is_desktop() {
-                28.0
+                29.0
             } else {
-                36.0
+                38.0
             })
         })
         .px(move || {
             px(if theme::detect_device_form().is_desktop() {
-                9.0
+                9.5
             } else {
                 12.0
             })
@@ -903,12 +1006,25 @@ pub fn app_input(
             px(if theme::detect_device_form().is_desktop() {
                 radius::CONTROL
             } else {
-                radius::TOUCH_CONTROL
+                10.0
             })
         })
-        .bg(theme::card)
+        .border_curve(BorderCurve::Continuous)
+        .bg(move || {
+            if err_bg.get().is_some() {
+                theme::status_error_tint()
+            } else {
+                theme::surface_inset()
+            }
+        })
         .border_1()
-        .border_color(theme::input)
+        .border_color(move || {
+            if err_border.get().is_some() {
+                theme::status_error()
+            } else {
+                theme::input()
+            }
+        })
         .text_size(move || {
             px(if theme::detect_device_form().is_desktop() {
                 font_size::CONTROL
@@ -917,7 +1033,9 @@ pub fn app_input(
             })
         })
         .text_color(theme::fg)
-        .placeholder_color(move || theme::resolve_color(theme::text_faint()))
+        .placeholder_color(move || {
+            theme::resolve_color(theme::color_with_alpha(theme::muted_fg(), 0.74))
+        })
         .focus_visible(theme::focus_ring)
         .disabled_style(|s| s.opacity(0.45).bg(theme::surface_inset));
 
@@ -926,6 +1044,87 @@ pub fn app_input(
     } else {
         inp
     }
+}
+
+/// Reusable labeled & validated form field container:
+/// - Visible label + optional crimson `*` required marker + optional trailing action/help widget
+/// - Crimson label & inline crimson caption (`AlertCircle` + localized message) when `error` is `Some`.
+pub fn app_form_field(
+    label: impl IntoReactive<SharedString>,
+    required: bool,
+    trailing: Option<AnyElement>,
+    error: impl IntoReactive<Option<SharedString>>,
+    control: impl IntoElement,
+) -> View {
+    let label_rx = label.into_reactive();
+    let err_rx = error.into_reactive();
+    let err_for_lbl = err_rx.clone();
+    let err_for_show = err_rx.clone();
+    let err_for_txt = err_rx;
+
+    let mut label_group = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(
+            text(move || label_rx.get())
+                .text_size(px(font_size::CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if err_for_lbl.get().is_some() {
+                        theme::status_error()
+                    } else {
+                        theme::muted_fg()
+                    }
+                }),
+        );
+    if required {
+        label_group = label_group.child(
+            text("*")
+                .text_size(px(font_size::CAPTION))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::status_error),
+        );
+    }
+
+    let mut top = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(label_group);
+    if let Some(tr) = trailing {
+        top = top.child(tr);
+    }
+
+    view()
+        .w_full()
+        .gap_1()
+        .child(top)
+        .child(control)
+        .child(when(
+            move || err_for_show.get().is_some(),
+            move || {
+                let err_txt = err_for_txt.clone();
+                view()
+                    .test_id("form-field-error")
+                    .w_full()
+                    .pt_0p5()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(icon(Icon::AlertCircle, 12.0, theme::status_error))
+                    .child(
+                        text(move || err_txt.get().unwrap_or_default())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(font_size::MICRO))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::status_error),
+                    )
+            },
+        ))
 }
 
 /// Styled NSH `Select` (anchored `10pt` popover on Desktop, bottom `Sheet` on Phone/Tablet).
@@ -1047,19 +1246,34 @@ pub fn app_select(
         )
 }
 
-/// Option descriptor for [`segmented_control`].
-#[derive(Debug, Clone)]
+/// Option descriptor for [`segmented_control`] and [`nsh_pill_tabs`].
+#[derive(Clone)]
 pub struct SegmentOption {
     pub id: SharedString,
-    pub label: SharedString,
+    pub label: Reactive<SharedString>,
+    pub has_error: Option<Rc<dyn Fn() -> bool>>,
+}
+
+impl std::fmt::Debug for SegmentOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentOption")
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 impl SegmentOption {
-    pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+    pub fn new(id: impl Into<SharedString>, label: impl IntoReactive<SharedString>) -> Self {
         Self {
             id: id.into(),
-            label: label.into(),
+            label: label.into_reactive(),
+            has_error: None,
         }
+    }
+
+    pub fn with_error(mut self, predicate: impl Fn() -> bool + 'static) -> Self {
+        self.has_error = Some(Rc::new(predicate));
+        self
     }
 }
 
@@ -1074,6 +1288,7 @@ pub fn segmented_control(
 ) -> TabsElement {
     let sel_rx = selected_id.into_reactive();
     let on_select = Rc::new(on_select);
+    let dense_phone = options.len() >= 5;
 
     let mut strip = tabs()
         .h(move || {
@@ -1128,6 +1343,37 @@ pub fn segmented_control(
             move || sel_for_fg.get() == id
         };
 
+        let err_pred = opt.has_error.clone();
+        let lbl_rx = opt.label.clone();
+        let mut lbl_row = view().flex_row().items_center().justify_center().gap_1().child(
+            text(move || lbl_rx.get())
+                .number_of_lines(1)
+                .text_size(move || {
+                    let f = theme::detect_device_form();
+                    px(if f.is_desktop() {
+                        font_size::CAPTION
+                    } else if dense_phone && f.is_phone() {
+                        12.5
+                    } else {
+                        font_size::CONTROL
+                    })
+                })
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if is_selected_fg() {
+                        theme::fg()
+                    } else {
+                        theme::muted_fg()
+                    }
+                }),
+        );
+        if let Some(pred) = err_pred {
+            lbl_row = lbl_row.child(when(
+                move || pred(),
+                move || status_dot(Tone::Error, 6.0),
+            ));
+        }
+
         let mut item = tab()
             .selected(is_selected)
             .hit_slop(move || {
@@ -1144,7 +1390,13 @@ pub fn segmented_control(
             })
             .on_press(move || cb(id_click.clone()))
             .h_full()
-            .px_2p5()
+            .px(move || {
+                px(if dense_phone && theme::detect_device_form().is_phone() {
+                    6.0
+                } else {
+                    10.0
+                })
+            })
             .rounded(move || {
                 px(if theme::detect_device_form().is_desktop() {
                     radius::CONTROL
@@ -1171,25 +1423,7 @@ pub fn segmented_control(
             .justify_center()
             .hover(|s| s.bg(theme::hover_wash))
             .focus_visible(theme::focus_ring)
-            .child(
-                text(opt.label)
-                    .number_of_lines(1)
-                    .text_size(move || {
-                        px(if theme::detect_device_form().is_desktop() {
-                            font_size::CAPTION
-                        } else {
-                            font_size::CONTROL
-                        })
-                    })
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
-                        if is_selected_fg() {
-                            theme::fg()
-                        } else {
-                            theme::muted_fg()
-                        }
-                    }),
-            );
+            .child(lbl_row);
 
         if fill_width {
             item = item.flex_1().min_w(px(0.0));
@@ -1333,6 +1567,28 @@ pub fn nsh_pill_tabs(
             move || sel_for_fg.get() == id
         };
 
+        let err_pred = opt.has_error.clone();
+        let lbl_rx = opt.label.clone();
+        let mut pill_lbl = view().flex_row().items_center().justify_center().gap_1p5().child(
+            text(move || lbl_rx.get())
+                .number_of_lines(1)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if is_selected_fg() {
+                        theme::fg()
+                    } else {
+                        theme::muted_fg()
+                    }
+                }),
+        );
+        if let Some(pred) = err_pred {
+            pill_lbl = pill_lbl.child(when(
+                move || pred(),
+                move || status_dot(Tone::Error, 6.0),
+            ));
+        }
+
         strip = strip.child(
             tab()
                 .selected(is_selected)
@@ -1360,19 +1616,7 @@ pub fn nsh_pill_tabs(
                 .justify_center()
                 .hover(|s| s.bg(theme::hover_wash))
                 .focus_visible(theme::focus_ring)
-                .child(
-                    text(opt.label)
-                        .number_of_lines(1)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if is_selected_fg() {
-                                theme::fg()
-                            } else {
-                                theme::muted_fg()
-                            }
-                        }),
-                ),
+                .child(pill_lbl),
         );
     }
 
@@ -1590,8 +1834,22 @@ pub fn inset_disclosure_row(
     value: impl IntoReactive<SharedString>,
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
+    inset_disclosure_row_validated(lead_icon, title, value, false, on_press)
+}
+
+/// Interactive disclosure row inside [`inset_group`] with an optional crimson validation dot.
+pub fn inset_disclosure_row_validated(
+    lead_icon: Option<Icon>,
+    title: impl IntoReactive<SharedString>,
+    value: impl IntoReactive<SharedString>,
+    has_error: impl IntoReactive<bool>,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
     let title_rx = title.into_reactive();
     let val_rx = value.into_reactive();
+    let err_rx = has_error.into_reactive();
+    let err_dot = err_rx.clone();
+    let err_fg = err_rx;
 
     let mut left = view()
         .flex_1()
@@ -1602,19 +1860,42 @@ pub fn inset_disclosure_row(
     if let Some(ic) = lead_icon {
         left = left.child(icon(ic, 16.0, theme::muted_fg));
     }
-    left = left.child(
-        text(move || title_rx.get())
-            .number_of_lines(1)
-            .text_size(px(font_size::BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::fg),
-    );
+    left = left
+        .child(
+            text(move || title_rx.get())
+                .number_of_lines(1)
+                .text_size(px(font_size::BODY))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if err_fg.get() {
+                        theme::status_error()
+                    } else {
+                        theme::fg()
+                    }
+                }),
+        )
+        .child(when(
+            move || err_dot.get(),
+            move || status_dot(Tone::Error, 6.0),
+        ));
 
     button()
         .on_press(on_press)
         .w_full()
-        .min_h(px(48.0))
-        .px_3p5()
+        .min_h(move || {
+            px(if theme::detect_device_form().is_phone() {
+                50.0
+            } else {
+                48.0
+            })
+        })
+        .px(move || {
+            px(if theme::detect_device_form().is_phone() {
+                16.0
+            } else {
+                14.0
+            })
+        })
         .py_2()
         .flex_row()
         .items_center()
@@ -1926,12 +2207,18 @@ pub fn help_popover_trigger(
         )
 }
 
-/// Compact spinner indicator (static ring icon under Reduce Motion).
+/// Compact animated circular arc spinner (static ring under Reduce Motion).
 pub fn loading_spinner(size_pt: f32, color: impl IntoReactive<AdaptiveColor>) -> View {
-    view()
+    let spinner = view()
+        .test_id("loading-spinner")
         .size(px(size_pt))
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .child(icon(Icon::Refresh, size_pt, color))
+        .child(icon(Icon::Loader, size_pt, color));
+    if reduce_motion() {
+        spinner
+    } else {
+        spinner.animate_spin()
+    }
 }

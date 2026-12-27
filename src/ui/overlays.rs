@@ -22,7 +22,7 @@ use nsh_core::{prelude::*, time::now};
 
 use super::{
     controls::{ButtonKind, ButtonSize, app_button, hairline, icon_button},
-    icons::{Icon, icon},
+    icons::{Icon, icon, icon_reactive},
     motion,
     theme::{self, DeviceForm, Elevated, Elevation, Tone, font_size, radius},
 };
@@ -119,7 +119,7 @@ where
                         (avail * 0.90).max(260.0)
                     };
                     let header_est = if has_subtitle { 68.0 } else { 48.0 };
-                    let footer_est = if has_footer { 56.0 } else { 0.0 };
+                    let footer_est = if has_footer { 66.0 } else { 0.0 };
                     let scroll_max_h =
                         (panel_max_h - header_est - footer_est - pb_val).max(120.0);
                     (panel_max_h, pb_val, scroll_max_h)
@@ -181,6 +181,9 @@ where
                             .gap_2()
                             .child(foot()),
                     );
+                }
+                if let Some(store) = use_context::<crate::state::AppStore>() {
+                    panel = panel.child(crate::shell::store_toast_overlay(store));
                 }
 
                 sheet()
@@ -326,6 +329,27 @@ where
                                 );
                             }
 
+                            let mut modal_root = view()
+                                .flex_1()
+                                .w_full()
+                                .h_full()
+                                .items_center()
+                                .justify_center()
+                                .p_4()
+                                .child(
+                                    view()
+                                        .absolute()
+                                        .inset_0()
+                                        .bg(theme::scrim)
+                                        .focusable(false)
+                                        .on_press(move || close_scrim()),
+                                )
+                                .child(card);
+                            if let Some(store) = use_context::<crate::state::AppStore>() {
+                                modal_root =
+                                    modal_root.child(crate::shell::store_toast_overlay(store));
+                            }
+
                             dialog()
                                 .animation(if reduce_motion() {
                                     ModalAnimation::None
@@ -334,24 +358,7 @@ where
                                 })
                                 .label(move || title_a11y.get())
                                 .on_cancel(move || close_cancel())
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .w_full()
-                                        .h_full()
-                                        .items_center()
-                                        .justify_center()
-                                        .p_4()
-                                        .child(
-                                            view()
-                                                .absolute()
-                                                .inset_0()
-                                                .bg(theme::scrim)
-                                                .focusable(false)
-                                                .on_press(move || close_scrim()),
-                                        )
-                                        .child(card),
-                                )
+                                .child(modal_root)
                         })
                     },
                 )
@@ -398,22 +405,34 @@ pub fn confirm_destructive_dialog(
             let ok_lbl = confirm_rx.clone();
             let c_cb = cancel_for_btn.clone();
             let ok_cb = on_confirm.clone();
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(app_button(
-                    ButtonKind::Default,
-                    ButtonSize::Md,
-                    move || c_lbl.get(),
-                    move || c_cb(),
-                ))
-                .child(app_button(
-                    ButtonKind::Destructive,
-                    ButtonSize::Md,
-                    move || ok_lbl.get(),
-                    move || ok_cb(),
-                ))
+            let cancel_btn = app_button(
+                ButtonKind::Default,
+                ButtonSize::Md,
+                move || c_lbl.get(),
+                move || c_cb(),
+            );
+            let ok_btn = app_button(
+                ButtonKind::Destructive,
+                ButtonSize::Md,
+                move || ok_lbl.get(),
+                move || ok_cb(),
+            );
+            if theme::detect_device_form().is_phone() {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .child(cancel_btn.flex_1().h(px(42.0)).rounded(move || px(10.0)))
+                    .child(ok_btn.flex_1().h(px(42.0)).rounded(move || px(10.0)))
+            } else {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(cancel_btn)
+                    .child(ok_btn)
+            }
         }),
     )
 }
@@ -563,7 +582,7 @@ pub fn phone_action_sheet(
         groups_col = groups_col.child(build_group(destructive, on_close));
     }
 
-    let content = view()
+    let mut content = view()
         .test_id("phone-action-sheet-surface")
         .w_full()
         .px_3p5()
@@ -610,6 +629,9 @@ pub fn phone_action_sheet(
                         .text_color(theme::fg),
                 ),
         );
+    if let Some(store) = use_context::<crate::state::AppStore>() {
+        content = content.child(crate::shell::store_toast_overlay(store));
+    }
 
     sheet()
         .open(move || Some(open_rx.get()))
@@ -793,33 +815,24 @@ pub fn command_palette_dialog(
             let close_cmd = on_close.clone();
 
             untracked(move || {
-                dialog()
-                    .animation(if reduce_motion() {
-                        ModalAnimation::None
-                    } else {
-                        ModalAnimation::Fade
-                    })
-                    .label(SharedString::from("Command Palette"))
-                    .on_cancel(move || close_dialog())
+                let mut modal_root = view()
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .pt(px(68.0))
+                    .px_4()
                     .child(
-                    view()
-                        .flex_1()
-                        .w_full()
-                        .h_full()
-                        .items_center()
-                        .pt(px(68.0))
-                        .px_4()
-                        .child(
-                            view()
-                                .absolute()
-                                .inset_0()
-                                .bg(theme::scrim)
-                                .focusable(false)
-                                .on_press(move || close_scrim()),
-                        )
-                        .child(
-                            view()
-                                .test_id("command-palette-surface")
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .bg(theme::scrim)
+                            .focusable(false)
+                            .on_press(move || close_scrim()),
+                    )
+                    .child(
+                        view()
+                            .test_id("command-palette-surface")
                                 .w(move || px((window().width.0 - 32.0).min(520.0)))
                                 .rounded(px(radius::CARD))
                                 .border_curve(BorderCurve::Continuous)
@@ -926,8 +939,19 @@ pub fn command_palette_dialog(
                                                 ),
                                         ),
                                 ),
-                        ),
-                    )
+                        );
+                if let Some(store) = use_context::<crate::state::AppStore>() {
+                    modal_root = modal_root.child(crate::shell::store_toast_overlay(store));
+                }
+                dialog()
+                    .animation(if reduce_motion() {
+                        ModalAnimation::None
+                    } else {
+                        ModalAnimation::Fade
+                    })
+                    .label(SharedString::from("Command Palette"))
+                    .on_cancel(move || close_dialog())
+                    .child(modal_root)
             })
         },
     )
@@ -1065,26 +1089,20 @@ pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
 
     let placement = move || {
         if theme::detect_device_form().is_phone() {
-            Anchor::BottomCenter
+            Anchor::TopCenter
         } else {
-            Anchor::BottomRight
+            Anchor::TopRight
         }
     };
 
     overlay()
+        .z_index(10_000)
         .inset_0()
         .pointer_events(PointerEvents::BoxNone)
         .p_4()
-        .pb(move || {
-            let extra = if theme::detect_device_form().is_phone() {
-                68.0
-            } else {
-                16.0
-            };
-            px(safe_area().bottom.0 + extra)
-        })
+        .pt(move || px(safe_area().top.0 + 12.0))
         .items_end()
-        .justify_end()
+        .justify_start()
         .child(
             toast_stack()
                 .placement(placement)
@@ -1095,12 +1113,20 @@ pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
                     controller.shown,
                     |(id, _, _)| *id,
                     move |item, _| {
-                        let kind_now = item.with_untracked(|(_, p, _)| p.kind);
-                        let (glyph, tone) = match kind_now {
-                            ToastKind::Connected => (Icon::Check, Tone::Connected),
-                            ToastKind::Warn => (Icon::AlertTriangle, Tone::Warn),
-                            ToastKind::Error => (Icon::AlertCircle, Tone::Error),
-                            ToastKind::Info => (Icon::Info, Tone::Info),
+                        let glyph = move || match item.with(|(_, p, _)| p.kind) {
+                            ToastKind::Connected => Icon::Check,
+                            ToastKind::Warn => Icon::AlertTriangle,
+                            ToastKind::Error => Icon::AlertCircle,
+                            ToastKind::Info => Icon::Info,
+                        };
+                        let tone_fg = move || {
+                            let tone = match item.with(|(_, p, _)| p.kind) {
+                                ToastKind::Connected => Tone::Connected,
+                                ToastKind::Warn => Tone::Warn,
+                                ToastKind::Error => Tone::Error,
+                                ToastKind::Info => Tone::Info,
+                            };
+                            theme::tone_colors(tone).0
                         };
                         toast()
                             .transition_status(move || item.with(|(_, _, s)| *s))
@@ -1125,9 +1151,9 @@ pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
                             .surface_elevation(Elevation::Toast)
                             .transition_all()
                             .duration(move || motion::transition_ms(150.0))
-                            .starting_class("opacity-0 translate-y-2")
+                            .starting_class("opacity-0 -translate-y-2")
                             .ending_class("opacity-0 scale-95")
-                            .child(icon(glyph, 14.0, move || theme::tone_colors(tone).0))
+                            .child(icon_reactive(glyph, 14.0, tone_fg))
                             .child(
                                 text(move || item.with(|(_, p, _)| p.message.clone()))
                                     .flex_1()

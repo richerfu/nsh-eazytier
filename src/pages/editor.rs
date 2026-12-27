@@ -12,19 +12,21 @@ use easytier_gui_core::{
     AclAction, AclChain, AclChainType, AclConfig, AclGroupDeclaration, AclIntentRule, AclProtocol,
     AuthMode, CompressionAlgo, DhcpMode, DnsConfig, DnsRecord, DnsRecordType, DnsZoneConfig,
     EncryptionAlgorithm, P2pMode, PeerConfig, PortForwardConfig, PortForwardProto,
-    ProxyNetworkConfig, ValidationSeverity, community_shared_nodes, generate_random_secret,
-    generate_x25519_keypair, parse_derp_map_json,
+    ProxyNetworkConfig, ValidationSeverity, generate_random_secret, generate_x25519_keypair,
+    parse_derp_map_json,
 };
 use nsh_base::{SelectItem, editor as code_editor};
-use nsh_core::prelude::*;
+use nsh_core::{element::desktop::title_bar as title_bar_insets, prelude::*};
 
 use crate::state::{AppStore, EditorTab, ModalKind, PhoneEditorPage, PhoneRoute, ToastKind};
-use crate::ui::theme::{self, DeviceForm, Tone, font_size, mono_font, radius, space};
+use crate::ui::theme::{
+    self, DeviceForm, Elevated, Elevation, Tone, font_size, mono_font, radius, space,
+};
 use crate::ui::{
     ButtonKind, ButtonSize, Icon, SegmentOption, alert_banner, app_button, app_button_icon,
-    app_checkbox, app_input, app_select, card, hairline, help_popover_trigger,
-    inset_disclosure_row, inset_group, meta_chip, mobile_card, nsh_pill_tabs, section_head,
-    segmented_control, status_pill, switch_row,
+    app_checkbox, app_form_field, app_input, app_select, app_validated_input, card, hairline,
+    help_popover_trigger, icon_button, inset_disclosure_row_validated, inset_group, meta_chip,
+    mobile_card, nsh_pill_tabs, section_head, segmented_control, status_pill, switch_row,
 };
 
 /// Main Configuration Editor entry point across Desktop, Pad, and Phone.
@@ -54,7 +56,7 @@ pub fn phone_editor_subpage(store: AppStore, sub: PhoneEditorPage) -> AnyElement
             view()
                 .w_full()
                 .p(px(space::PAGE_PHONE))
-                .pb(px(36.0))
+                .pb(move || px(safe_area().bottom.0 + 28.0))
                 .gap(px(18.0))
                 .child(readonly_env_banner(store))
                 .child(body),
@@ -77,8 +79,21 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
     let header = view()
         .test_id("editor-header")
         .w_full()
-        .min_h(px(44.0))
-        .px(px(pad_x))
+        .min_h(move || {
+            px(if is_desktop {
+                title_bar_insets().top.0.max(44.0)
+            } else {
+                44.0
+            })
+        })
+        .pl(px(pad_x))
+        .pr(move || {
+            px(if is_desktop {
+                title_bar_insets().right.0 + pad_x
+            } else {
+                pad_x
+            })
+        })
         .py(px(6.0))
         .flex_row()
         .items_center()
@@ -86,11 +101,13 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
         .gap(px(12.0))
         .border_b_1()
         .border_color(theme::surface_line)
+        .window_drag(is_desktop)
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .window_drag(false)
                 .child(app_button_icon(
                     ButtonKind::Ghost,
                     ButtonSize::Sm,
@@ -130,6 +147,7 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .window_drag(false)
                 .child(when(
                     move || is_desktop && store.editor_tab.get() != EditorTab::Toml,
                     move || {
@@ -155,7 +173,7 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
                             ButtonKind::Default,
                             ButtonSize::Md,
                             move || SharedString::from(store.t("action.save_only")),
-                            move || store.commit_editor_save(false),
+                            move || attempt_desktop_commit_save(store, false),
                         )
                     },
                 ))
@@ -199,6 +217,7 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
                                         }
                                     },
                                 )
+                                .test_id("editor-save-btn")
                                 .into_element()
                             } else if is_running {
                                 app_button_icon(
@@ -208,8 +227,9 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
                                     move || {
                                         SharedString::from(store.t("action.save_and_reconnect"))
                                     },
-                                    move || store.commit_editor_save(true),
+                                    move || attempt_desktop_commit_save(store, true),
                                 )
+                                .test_id("editor-save-btn")
                                 .into_element()
                             } else {
                                 app_button_icon(
@@ -219,6 +239,7 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
                                     move || SharedString::from(store.t("action.save")),
                                     move || store.request_save_editor(),
                                 )
+                                .test_id("editor-save-btn")
                                 .into_element()
                             }
                         })
@@ -228,11 +249,29 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
 
     let pill_tabs = nsh_pill_tabs(
         vec![
-            SegmentOption::new("basic", store.t_untracked("editor.tab.basic")),
-            SegmentOption::new("routing", store.t_untracked("editor.tab.routing")),
-            SegmentOption::new("transport", store.t_untracked("editor.tab.transport")),
-            SegmentOption::new("forwards", store.t_untracked("editor.tab.forwards_acl")),
-            SegmentOption::new("toml", store.t_untracked("editor.tab.toml")),
+            SegmentOption::new("basic", move || {
+                SharedString::from(store.t("editor.tab.basic"))
+            })
+            .with_error(move || store.editor_tab_has_errors(EditorTab::Basic)),
+            SegmentOption::new("routing", move || {
+                SharedString::from(store.t("editor.tab.routing"))
+            })
+            .with_error(move || store.editor_tab_has_errors(EditorTab::Routing)),
+            SegmentOption::new("transport", move || {
+                SharedString::from(store.t("editor.tab.transport"))
+            })
+            .with_error(move || store.editor_tab_has_errors(EditorTab::Transport)),
+            SegmentOption::new("forwards", move || {
+                SharedString::from(store.t("editor.tab.forwards_acl"))
+            })
+            .with_error(move || store.editor_tab_has_errors(EditorTab::ForwardsAcl)),
+            SegmentOption::new("toml", move || {
+                SharedString::from(store.t("editor.tab.toml"))
+            })
+            .with_error(move || {
+                store.editor_toml_error.get().is_some()
+                    || store.editor_tab_has_errors(EditorTab::Toml)
+            }),
         ],
         move || {
             SharedString::from(match store.editor_tab.get() {
@@ -294,7 +333,7 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
                 ),
         );
 
-    let split_toml_pane = when(
+    let split_toml_drawer = when(
         move || {
             is_desktop
                 && store.editor_toml_split.get()
@@ -303,33 +342,70 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
         move || {
             view()
                 .test_id("editor-toml-split-pane")
-                .w(px(390.0))
-                .flex_shrink_0()
-                .h_full()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .z_index(40)
+                .w(px(384.0))
+                .bg(theme::popover)
                 .border_l_1()
-                .border_color(theme::surface_line)
-                .p(px(14.0))
-                .gap(px(10.0))
-                .child(section_head(
-                    "TOML 实时预览",
-                    Some(
-                        app_button_icon(
-                            ButtonKind::Ghost,
-                            ButtonSize::Xs,
-                            Icon::Copy,
-                            "复制",
-                            move || {
-                                store.copy_text(
-                                    store.editor_toml_text.get_untracked(),
-                                    "copy-toml",
-                                    "已复制 TOML 配置",
-                                );
-                            },
+                .border_color(theme::border)
+                .surface_elevation(Elevation::Modal)
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(40.0))
+                        .px_3p5()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            text("TOML 实时预览")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::fg),
                         )
-                        .into_element(),
-                    ),
-                ))
-                .child(toml_editor_widget(store, true, 540.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(app_button_icon(
+                                    ButtonKind::Ghost,
+                                    ButtonSize::Xs,
+                                    Icon::Copy,
+                                    "复制",
+                                    move || {
+                                        store.copy_text(
+                                            store.editor_toml_text.get_untracked(),
+                                            "copy-toml",
+                                            "已复制 TOML 配置",
+                                        );
+                                    },
+                                ))
+                                .child(
+                                    icon_button(
+                                        Icon::Close,
+                                        ButtonKind::Ghost,
+                                        true,
+                                        SharedString::from("Close TOML preview"),
+                                        move || store.editor_toml_split.set(false),
+                                    )
+                                    .test_id("editor-toml-split-close"),
+                                ),
+                        ),
+                )
+                .child(hairline())
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .p(px(12.0))
+                        .child(toml_editor_widget(store, true, 540.0)),
+                )
         },
     );
 
@@ -342,12 +418,13 @@ fn desktop_pad_editor(store: AppStore, form: DeviceForm) -> AnyElement {
         .child(header)
         .child(
             view()
+                .test_id("desktop-editor-body")
+                .relative()
                 .flex_1()
                 .w_full()
                 .min_h(px(0.0))
-                .flex_row()
                 .child(main_form)
-                .child(split_toml_pane),
+                .child(split_toml_drawer),
         )
         .into_element()
 }
@@ -397,9 +474,11 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
         .test_id("phone-editor-header")
         .w_full()
         .flex_shrink_0()
+        .pt(move || px(safe_area().top.0 + 6.0))
+        .pb(px(8.0))
+        .pl(move || px(safe_area().left.0 + 12.0))
+        .pr(move || px(safe_area().right.0 + 12.0))
         .min_h(px(48.0))
-        .px(px(12.0))
-        .py(px(6.0))
         .bg(theme::glass_surface)
         .backdrop_blur(px(24.0))
         .border_b_1()
@@ -474,7 +553,17 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                             ButtonKind::Primary,
                             ButtonSize::Sm,
                             move || SharedString::from(store.t("action.save")),
-                            move || store.request_save_editor(),
+                            move || {
+                                store.request_save_editor();
+                                if let Some(id) = current_id()
+                                    && let Some(sub) = first_phone_subpage_for_errors(store)
+                                {
+                                    store.push_phone_route(PhoneRoute::Editor {
+                                        instance_id: id,
+                                        page: sub,
+                                    });
+                                }
+                            },
                         )
                         .test_id("phone-editor-save")
                         .into_element()
@@ -490,7 +579,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
         )),
         vec![
             phone_input_row(
-                "备注名称 (display_name)",
+                "备注名称",
                 move || {
                     SharedString::from(
                         store
@@ -500,7 +589,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                             .unwrap_or_default(),
                     )
                 },
-                "自定义别名（可选）",
+                "选填，便于识别的显示别名",
                 is_ro,
                 false,
                 move |v| {
@@ -510,7 +599,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 },
             ),
             phone_input_row(
-                "实例名称 (instance_name)",
+                "实例名称",
                 move || {
                     SharedString::from(
                         store
@@ -520,13 +609,16 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                             .unwrap_or_default(),
                     )
                 },
-                "my-instance",
+                "必填，本地实例标识，如 home-mesh",
                 is_ro,
                 true,
                 move |v| store.update_draft(|d| d.instance_name = v),
             ),
-            phone_input_row(
-                "本机主机名 (hostname)",
+            phone_validated_input_row(
+                store,
+                "hostname",
+                "本机主机名",
+                false,
                 move || {
                     SharedString::from(
                         store
@@ -536,9 +628,10 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                             .unwrap_or_default(),
                     )
                 },
-                "留空自动使用设备名",
+                "选填，留空自动使用系统设备名",
                 is_ro,
                 true,
+                None,
                 move |v| {
                     store.update_draft(|d| {
                         d.hostname = (!v.trim().is_empty()).then_some(v);
@@ -547,7 +640,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
             ),
             view()
                 .w_full()
-                .px(px(14.0))
+                .px(px(16.0))
                 .py(px(10.0))
                 .gap(px(6.0))
                 .child(
@@ -584,8 +677,11 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                     },
                 ))
                 .into_element(),
-            phone_input_row(
+            phone_validated_input_row(
+                store,
+                "network_name",
                 "网络名称",
+                true,
                 move || {
                     SharedString::from(
                         store
@@ -595,9 +691,10 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                             .unwrap_or_default(),
                     )
                 },
-                "my-mesh-net",
+                "必填，同网设备填写相同名称即可互联",
                 is_ro,
                 false,
+                Some("editor-network-name-input"),
                 move |v| store.update_draft(|d| d.network_name = v),
             ),
             when(
@@ -605,7 +702,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 move || {
                     view()
                         .w_full()
-                        .px(px(14.0))
+                        .px(px(16.0))
                         .py(px(10.0))
                         .gap(px(6.0))
                         .child(
@@ -642,7 +739,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                                         .unwrap_or_default(),
                                 )
                             },
-                            "输入共享密钥",
+                            "选填，建议设置密码，同网设备需保持一致",
                             is_ro,
                             true,
                             move |v| {
@@ -654,8 +751,11 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 },
             )
             .otherwise(move || {
-                view().w_full().child(phone_input_row(
-                    "临时凭证路径 (credential_file)",
+                view().w_full().child(phone_validated_input_row(
+                    store,
+                    "secure_mode.local_private_key",
+                    "临时凭证路径",
+                    true,
                     move || {
                         SharedString::from(
                             store
@@ -665,9 +765,10 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                                 .unwrap_or_default(),
                         )
                     },
-                    "easytier-web 颁发的凭证路径",
+                    "必填，easytier-web 颁发的凭证文件路径",
                     is_ro,
                     true,
+                    None,
                     move |v| {
                         store.update_draft(|d| {
                             d.credential_file = (!v.trim().is_empty()).then_some(v);
@@ -677,7 +778,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
             })
             .into_element(),
             view()
-                .px(px(14.0))
+                .px(px(16.0))
                 .child(switch_row(
                     "Noise 安全模式",
                     Some(SharedString::from("双向密钥身份认证，防御中间人攻击")),
@@ -696,13 +797,32 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
     );
 
     let addressing_group = inset_group(
-        Some(SharedString::from("虚拟地址")),
+        Some(SharedString::from("网卡模式与虚拟地址")),
         Some(SharedString::from(
-            "开启 DHCP 时由网络内自动协调分配 10.126.126.x；关闭后可手动指定静态 CIDR。",
+            "开启 DHCP 时由网络内自动协调分配 10.126.126.x；关闭系统虚拟网卡可切换至免权限用户态 (no_tun) 模式。",
         )),
         vec![
             view()
-                .px(px(14.0))
+                .px(px(16.0))
+                .child(
+                    switch_row(
+                        "使用系统虚拟网卡 (TUN)",
+                        Some(SharedString::from("关闭后进入免权限用户态 (no_tun) 模式")),
+                        move || {
+                            store
+                                .editor_draft
+                                .get()
+                                .map(|d| d.flags.enable_tun)
+                                .unwrap_or(true)
+                        },
+                        is_ro,
+                        move |on| store.update_draft(|d| d.flags.enable_tun = on),
+                    )
+                    .test_id("editor-enable-tun-toggle"),
+                )
+                .into_element(),
+            view()
+                .px(px(16.0))
                 .child(switch_row(
                     "DHCP 自动分配 IPv4",
                     None,
@@ -719,8 +839,11 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                     },
                 ))
                 .into_element(),
-            phone_input_row(
+            phone_validated_input_row(
+                store,
+                "ipv4",
                 "静态 IPv4",
+                false,
                 move || {
                     SharedString::from(
                         store
@@ -730,17 +853,21 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                             .unwrap_or_default(),
                     )
                 },
-                "10.126.126.14/24",
+                "如 10.126.126.14/24（关闭 DHCP 时必填）",
                 move || is_ro() || dhcp_on(),
                 true,
+                Some("editor-static-ipv4-input"),
                 move |v| {
                     store.update_draft(|d| {
                         d.ipv4 = (!v.trim().is_empty()).then_some(v);
                     })
                 },
             ),
-            phone_input_row(
-                "DHCP IPv4 地址池 (dhcp_ipv4_cidr)",
+            phone_validated_input_row(
+                store,
+                "dhcp_ipv4_cidr",
+                "DHCPv4 地址池",
+                false,
                 move || {
                     SharedString::from(
                         store
@@ -750,9 +877,10 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                             .unwrap_or_default(),
                     )
                 },
-                "10.126.126.0/24（可选）",
+                "选填，如 10.126.126.0/24",
                 move || is_ro() || !dhcp_on(),
                 true,
+                None,
                 move |v| {
                     store.update_draft(|d| {
                         d.dhcp_ipv4_cidr = (!v.trim().is_empty()).then_some(v);
@@ -760,7 +888,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 },
             ),
             view()
-                .px(px(14.0))
+                .px(px(16.0))
                 .child(switch_row(
                     "IPv6 支持",
                     None,
@@ -770,7 +898,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 ))
                 .into_element(),
             view()
-                .px(px(14.0))
+                .px(px(16.0))
                 .child(switch_row(
                     "DHCPv6 自动分配",
                     None,
@@ -794,7 +922,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 ))
                 .into_element(),
             view()
-                .px(px(14.0))
+                .px(px(16.0))
                 .child(switch_row(
                     "公网 IPv6 自动宣告",
                     None,
@@ -809,8 +937,11 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                     move |on| store.update_draft(|d| d.ipv6_public_addr_auto = on),
                 ))
                 .into_element(),
-            phone_input_row(
+            phone_validated_input_row(
+                store,
+                "ipv6",
                 "静态 IPv6",
+                false,
                 move || {
                     SharedString::from(
                         store
@@ -820,17 +951,21 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                             .unwrap_or_default(),
                     )
                 },
-                "fd00:e7::14/64",
+                "选填，如 fd00:e7::14/64",
                 move || is_ro() || !ipv6_on(),
                 true,
+                None,
                 move |v| {
                     store.update_draft(|d| {
                         d.ipv6 = (!v.trim().is_empty()).then_some(v);
                     })
                 },
             ),
-            phone_input_row(
-                "DHCPv6 地址池 (dhcp_ipv6_cidr)",
+            phone_validated_input_row(
+                store,
+                "dhcp_ipv6_cidr",
+                "DHCPv6 地址池",
+                false,
                 move || {
                     SharedString::from(
                         store
@@ -840,9 +975,10 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                             .unwrap_or_default(),
                     )
                 },
-                "fd00:e7::/64（可选）",
+                "选填，如 fd00:e7::/64",
                 move || is_ro() || !ipv6_on(),
                 true,
+                None,
                 move |v| {
                     store.update_draft(|d| {
                         d.dhcp_ipv6_cidr = (!v.trim().is_empty()).then_some(v);
@@ -858,13 +994,14 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
             "所有修改需点击顶栏「保存」后写入配置；运行中网络可选择立即重连生效。",
         )),
         vec![
-            inset_disclosure_row(
+            inset_disclosure_row_validated(
                 Some(Icon::Globe),
-                "初始节点与社区节点",
+                "初始节点",
                 move || {
                     let count = store.editor_draft.get().map(|d| d.peers.len()).unwrap_or(0);
                     SharedString::from(format!("{count} 个节点"))
                 },
+                move || editor_has_error_prefix(store, "peers"),
                 move || {
                     if let Some(id) = current_id() {
                         store.push_phone_route(PhoneRoute::Editor {
@@ -875,7 +1012,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 },
             )
             .into_element(),
-            inset_disclosure_row(
+            inset_disclosure_row_validated(
                 Some(Icon::Route),
                 "网络与子网路由",
                 move || {
@@ -886,6 +1023,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                         .unwrap_or(0);
                     SharedString::from(format!("{count} 条子网"))
                 },
+                move || store.editor_tab_has_errors(EditorTab::Routing),
                 move || {
                     if let Some(id) = current_id() {
                         store.push_phone_route(PhoneRoute::Editor {
@@ -896,7 +1034,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 },
             )
             .into_element(),
-            inset_disclosure_row(
+            inset_disclosure_row_validated(
                 Some(Icon::Shield),
                 "传输、加密与协议",
                 move || {
@@ -917,6 +1055,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                         .unwrap_or_default();
                     SharedString::from(summary)
                 },
+                move || store.editor_tab_has_errors(EditorTab::Transport),
                 move || {
                     if let Some(id) = current_id() {
                         store.push_phone_route(PhoneRoute::Editor {
@@ -927,7 +1066,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 },
             )
             .into_element(),
-            inset_disclosure_row(
+            inset_disclosure_row_validated(
                 Some(Icon::Key),
                 "端口转发、VPN 入口与 ACL",
                 move || {
@@ -944,6 +1083,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                         .unwrap_or_default();
                     SharedString::from(summary)
                 },
+                move || store.editor_tab_has_errors(EditorTab::ForwardsAcl),
                 move || {
                     if let Some(id) = current_id() {
                         store.push_phone_route(PhoneRoute::Editor {
@@ -954,7 +1094,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 },
             )
             .into_element(),
-            inset_disclosure_row(
+            inset_disclosure_row_validated(
                 Some(Icon::FileCode),
                 "TOML 源码",
                 move || {
@@ -963,6 +1103,10 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                     } else {
                         SharedString::from("双向同步")
                     }
+                },
+                move || {
+                    store.editor_toml_error.get().is_some()
+                        || store.editor_tab_has_errors(EditorTab::Toml)
                 },
                 move || {
                     if let Some(id) = current_id() {
@@ -988,7 +1132,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                     "删除此网络配置",
                     move || {
                         if let Some(id) = current_id() {
-                            store.active_modal.set(ModalKind::DeleteConfirm { instance_id: id });
+                            store.open_modal(ModalKind::DeleteConfirm { instance_id: id });
                         }
                     },
                 )
@@ -1012,7 +1156,7 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                     view()
                         .w_full()
                         .p(px(space::PAGE_PHONE))
-                        .pb(px(40.0))
+                        .pb(move || px(safe_area().bottom.0 + 28.0))
                         .gap(px(18.0))
                         .child(readonly_env_banner(store))
                         .child(validation_banner(store))
@@ -1159,7 +1303,7 @@ fn basic_section(store: AppStore, is_phone: bool) -> AnyElement {
                                         .unwrap_or_default(),
                                 )
                             },
-                            "自定义备注名（可选）",
+                            "选填，自定义备注名称",
                             is_ro,
                             false,
                             move |v| {
@@ -1181,7 +1325,7 @@ fn basic_section(store: AppStore, is_phone: bool) -> AnyElement {
                                         .unwrap_or_default(),
                                 )
                             },
-                            "instance_name",
+                            "必填，实例标识如 home-mesh",
                             is_ro,
                             true,
                             move |v| store.update_draft(|d| d.instance_name = v),
@@ -1220,24 +1364,26 @@ fn basic_section(store: AppStore, is_phone: bool) -> AnyElement {
                     },
                 ),
             ))
-            .child(field_row(
+            .child(validated_field_row(
+                store,
+                "network_name",
                 "网络名称 (network_name)",
+                true,
                 None,
-                app_input(
-                    move || {
-                        SharedString::from(
-                            store
-                                .editor_draft
-                                .get()
-                                .map(|d| d.network_name)
-                                .unwrap_or_default(),
-                        )
-                    },
-                    "例如：prod-mesh-hq",
-                    is_ro,
-                    true,
-                    move |v| store.update_draft(|d| d.network_name = v),
-                ),
+                move || {
+                    SharedString::from(
+                        store
+                            .editor_draft
+                            .get()
+                            .map(|d| d.network_name)
+                            .unwrap_or_default(),
+                    )
+                },
+                "必填，同网设备填写相同名称即可互联",
+                is_ro,
+                true,
+                Some("editor-network-name-input"),
+                move |v| store.update_draft(|d| d.network_name = v),
             ))
             .child(when(
                 move || !is_temp_cred(),
@@ -1260,7 +1406,7 @@ fn basic_section(store: AppStore, is_phone: bool) -> AnyElement {
                                                 .unwrap_or_default(),
                                         )
                                     },
-                                    "留空表示公开网络",
+                                    "选填，建议设置密码，同网设备需保持一致",
                                     is_ro,
                                     true,
                                     move |v| {
@@ -1289,28 +1435,30 @@ fn basic_section(store: AppStore, is_phone: bool) -> AnyElement {
             .child(when(
                 is_temp_cred,
                 move || {
-                    field_row(
+                    validated_field_row(
+                        store,
+                        "secure_mode.local_private_key",
                         "临时凭证文件路径 (credential_file)",
+                        true,
                         None,
-                        app_input(
-                            move || {
-                                SharedString::from(
-                                    store
-                                        .editor_draft
-                                        .get()
-                                        .and_then(|d| d.credential_file)
-                                        .unwrap_or_default(),
-                                )
-                            },
-                            "由 easytier-web 颁发的凭证路径",
-                            is_ro,
-                            true,
-                            move |v| {
-                                store.update_draft(|d| {
-                                    d.credential_file = (!v.trim().is_empty()).then_some(v);
-                                })
-                            },
-                        ),
+                        move || {
+                            SharedString::from(
+                                store
+                                    .editor_draft
+                                    .get()
+                                    .and_then(|d| d.credential_file)
+                                    .unwrap_or_default(),
+                            )
+                        },
+                        "必填，由 easytier-web 颁发的凭证文件路径",
+                        is_ro,
+                        true,
+                        None,
+                        move |v| {
+                            store.update_draft(|d| {
+                                d.credential_file = (!v.trim().is_empty()).then_some(v);
+                            })
+                        },
                     )
                 },
             ))
@@ -1333,11 +1481,33 @@ fn basic_section(store: AppStore, is_phone: bool) -> AnyElement {
     );
 
     let address_card = section_card(
-        "虚拟 IPv4 与 IPv6 地址",
+        "虚拟网卡 (TUN) 与 IPv4 / IPv6 地址",
         None,
         view()
             .w_full()
             .gap(px(12.0))
+            .child(
+                view()
+                    .test_id("editor-enable-tun-toggle")
+                    .w_full()
+                    .child(form_bool(
+                        is_phone,
+                        "使用系统虚拟网卡 (TUN)",
+                        Some(SharedString::from(
+                            "开启时创建系统 VPN/TUN 虚拟网卡；关闭即进入免权限用户态 (no_tun) 模式",
+                        )),
+                        move || {
+                            store
+                                .editor_draft
+                                .get()
+                                .map(|d| d.flags.enable_tun)
+                                .unwrap_or(true)
+                        },
+                        is_ro,
+                        move |on| store.update_draft(|d| d.flags.enable_tun = on),
+                    )),
+            )
+            .child(hairline())
             .child(form_bool(
                 is_phone,
                 "DHCP 自动分配 IPv4 (dhcp)",
@@ -1360,55 +1530,58 @@ fn basic_section(store: AppStore, is_phone: bool) -> AnyElement {
                     .flex_row()
                     .gap(px(10.0))
                     .child(
-                        field_row(
+                        validated_field_row(
+                            store,
+                            "ipv4",
                             "静态虚拟 IPv4 / 前缀",
+                            false,
                             None,
-                            app_input(
-                                move || {
-                                    SharedString::from(
-                                        store
-                                            .editor_draft
-                                            .get()
-                                            .and_then(|d| d.ipv4)
-                                            .unwrap_or_default(),
-                                    )
-                                },
-                                "10.126.126.14/24",
-                                move || is_ro() || dhcp_on(),
-                                true,
-                                move |v| {
-                                    store.update_draft(|d| {
-                                        d.ipv4 = (!v.trim().is_empty()).then_some(v);
-                                    })
-                                },
-                            ),
+                            move || {
+                                SharedString::from(
+                                    store
+                                        .editor_draft
+                                        .get()
+                                        .and_then(|d| d.ipv4)
+                                        .unwrap_or_default(),
+                                )
+                            },
+                            "如 10.126.126.14/24（关闭 DHCP 时必填）",
+                            move || is_ro() || dhcp_on(),
+                            true,
+                            Some("editor-static-ipv4-input"),
+                            move |v| {
+                                store.update_draft(|d| {
+                                    d.ipv4 = (!v.trim().is_empty()).then_some(v);
+                                })
+                            },
                         )
                         .flex_1(),
                     )
                     .child(
-                        field_row(
+                        validated_field_row(
+                            store,
+                            "dhcp_ipv4_cidr",
                             "DHCP IPv4 地址池 (dhcp_ipv4_cidr)",
+                            false,
                             None,
-                            app_input(
-                                move || {
-                                    SharedString::from(
-                                        store
-                                            .editor_draft
-                                            .get()
-                                            .and_then(|d| d.dhcp_ipv4_cidr)
-                                            .unwrap_or_default(),
-                                    )
-                                },
-                                "10.126.126.0/24（可选）",
-                                move || is_ro() || !dhcp_on(),
-                                true,
-                                move |v| {
-                                    store.update_draft(|d| {
-                                        d.dhcp_ipv4_cidr = (!v.trim().is_empty()).then_some(v);
-                                    })
-                                },
-                            )
-                            .test_id("editor-dhcp-ipv4-cidr"),
+                            move || {
+                                SharedString::from(
+                                    store
+                                        .editor_draft
+                                        .get()
+                                        .and_then(|d| d.dhcp_ipv4_cidr)
+                                        .unwrap_or_default(),
+                                )
+                            },
+                            "选填，如 10.126.126.0/24",
+                            move || is_ro() || !dhcp_on(),
+                            true,
+                            Some("editor-dhcp-ipv4-cidr"),
+                            move |v| {
+                                store.update_draft(|d| {
+                                    d.dhcp_ipv4_cidr = (!v.trim().is_empty()).then_some(v);
+                                })
+                            },
                         )
                         .flex_1(),
                     ),
@@ -1583,7 +1756,7 @@ fn basic_section(store: AppStore, is_phone: bool) -> AnyElement {
         .into_element()
 }
 
-fn peers_section(store: AppStore, _is_phone: bool) -> AnyElement {
+fn peers_section(store: AppStore, is_phone: bool) -> AnyElement {
     let is_ro = move || {
         store
             .editor_draft
@@ -1600,12 +1773,39 @@ fn peers_section(store: AppStore, _is_phone: bool) -> AnyElement {
             .with(|d| d.as_ref().map(|c| c.peers.clone()).unwrap_or_default())
     });
 
+    let add_peer_action = move || {
+        if is_ro() {
+            return;
+        }
+        let uri = new_uri.get_untracked().trim().to_string();
+        if uri.is_empty() {
+            return;
+        }
+        let pk = new_pubkey.get_untracked().trim().to_string();
+        store.update_draft(|d| {
+            d.peers.push(PeerConfig {
+                uri,
+                peer_public_key: (!pk.is_empty()).then_some(pk),
+            });
+        });
+        new_uri.set(String::new());
+        new_pubkey.set(String::new());
+    };
+
     section_card(
-        "初始节点 (peers) 与社区共享节点",
-        Some((
-            "初始节点 & 公钥固定",
-            "支持 tcp/udp/wg/ws/wss/quic/derp 协议；可为每个节点绑定 Noise peer_public_key。",
-        )),
+        if is_phone {
+            "初始节点"
+        } else {
+            "初始节点 (peers)"
+        },
+        if is_phone {
+            None
+        } else {
+            Some((
+                "初始节点 & 公钥固定",
+                "支持 tcp/udp/wg/ws/wss/quic/derp 协议；可为每个节点绑定 Noise peer_public_key。",
+            ))
+        },
         view()
             .w_full()
             .gap(px(12.0))
@@ -1691,7 +1891,42 @@ fn peers_section(store: AppStore, _is_phone: bool) -> AnyElement {
                     col.into_element()
                 })
             }))
-            .child(
+            .child(if is_phone {
+                view()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(app_input(
+                        move || SharedString::from(new_uri.get()),
+                        "输入对端或自建共享节点地址，如 tcp://x.x.x.x:11010",
+                        is_ro,
+                        true,
+                        move |v| new_uri.set(v),
+                    ))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                app_input(
+                                    move || SharedString::from(new_pubkey.get()),
+                                    "对端公钥（选填）",
+                                    is_ro,
+                                    true,
+                                    move |v| new_pubkey.set(v),
+                                )
+                                .flex_1(),
+                            )
+                            .child(app_button_icon(
+                                ButtonKind::Default,
+                                ButtonSize::Md,
+                                Icon::Plus,
+                                "添加",
+                                add_peer_action,
+                            )),
+                    )
+            } else {
                 view()
                     .w_full()
                     .flex_row()
@@ -1700,7 +1935,7 @@ fn peers_section(store: AppStore, _is_phone: bool) -> AnyElement {
                     .child(
                         app_input(
                             move || SharedString::from(new_uri.get()),
-                            "tcp://public.easytier.cn:11010",
+                            "输入对端或自建共享节点地址，如 tcp://x.x.x.x:11010",
                             is_ro,
                             true,
                             move |v| new_uri.set(v),
@@ -1710,7 +1945,7 @@ fn peers_section(store: AppStore, _is_phone: bool) -> AnyElement {
                     .child(
                         app_input(
                             move || SharedString::from(new_pubkey.get()),
-                            "peer_public_key（可选）",
+                            "peer_public_key（选填）",
                             is_ro,
                             true,
                             move |v| new_pubkey.set(v),
@@ -1722,65 +1957,25 @@ fn peers_section(store: AppStore, _is_phone: bool) -> AnyElement {
                         ButtonSize::Md,
                         Icon::Plus,
                         "添加",
+                        add_peer_action,
+                    ))
+            })
+            .child(when(
+                move || editor_has_error_prefix(store, "peers"),
+                move || {
+                    alert_banner(
+                        Tone::Error,
                         move || {
-                            if is_ro() {
-                                return;
-                            }
-                            let uri = new_uri.get_untracked().trim().to_string();
-                            if uri.is_empty() {
-                                return;
-                            }
-                            let pk = new_pubkey.get_untracked().trim().to_string();
-                            store.update_draft(|d| {
-                                d.peers.push(PeerConfig {
-                                    uri,
-                                    peer_public_key: (!pk.is_empty()).then_some(pk),
-                                });
-                            });
-                            new_uri.set(String::new());
-                            new_pubkey.set(String::new());
+                            SharedString::from(
+                                first_editor_error_with_prefix(store, "peers")
+                                    .unwrap_or_else(|| "请检查初始节点 URI 格式".to_string()),
+                            )
                         },
-                    )),
-            )
-            .child(hairline())
-            .child(
-                view()
-                    .w_full()
-                    .gap(px(8.0))
-                    .child(
-                        text("快捷添加社区共享节点")
-                            .text_size(px(font_size::CAPTION))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::muted_fg),
+                        None,
                     )
-                    .child({
-                        let mut chips = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-                        for node in community_shared_nodes() {
-                            let uri = node.uri.clone();
-                            let label = format!(
-                                "{} · {} ({}%)",
-                                node.name, node.region, node.load_percent
-                            );
-                            chips = chips.child(app_button(
-                                ButtonKind::Outline,
-                                ButtonSize::Xs,
-                                SharedString::from(label),
-                                move || {
-                                    if is_ro() {
-                                        return;
-                                    }
-                                    let u = uri.clone();
-                                    store.update_draft(|d| {
-                                        if !d.peers.iter().any(|p| p.uri == u) {
-                                            d.peers.push(PeerConfig::new(u));
-                                        }
-                                    });
-                                },
-                            ));
-                        }
-                        chips
-                    }),
-            )
+                },
+            ))
+            .child(hairline())
             .child(
                 view()
                     .w_full()
@@ -1865,7 +2060,11 @@ fn routing_section(store: AppStore, is_phone: bool) -> AnyElement {
             .w_full()
             .gap(px(12.0))
             .child(field_row(
-                "本机主机名 (hostname)",
+                if is_phone {
+                    "本机主机名"
+                } else {
+                    "本机主机名 (hostname)"
+                },
                 None,
                 app_input(
                     move || {
@@ -1889,7 +2088,11 @@ fn routing_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "启用 Magic DNS (accept_dns)",
+                if is_phone {
+                    "启用 Magic DNS"
+                } else {
+                    "启用 Magic DNS (accept_dns)"
+                },
                 Some(SharedString::from(
                     "通过 100.100.100.101 解析 <主机名>.et.net 与自定义 DNS 区域",
                 )),
@@ -1904,7 +2107,11 @@ fn routing_section(store: AppStore, is_phone: bool) -> AnyElement {
                 move |on| store.update_draft(|d| d.flags.accept_dns = on),
             ))
             .child(field_row(
-                "自定义 DNS 顶级域 ([dns].domain)",
+                if is_phone {
+                    "自定义 DNS 顶级域"
+                } else {
+                    "自定义 DNS 顶级域 ([dns].domain)"
+                },
                 None,
                 app_input(
                     move || {
@@ -1950,7 +2157,11 @@ fn routing_section(store: AppStore, is_phone: bool) -> AnyElement {
                                 .and_then(|d| d.dns)
                                 .map(|dns| dns.zones.len())
                                 .unwrap_or(0);
-                            SharedString::from(format!("自定义 DNS 区域与记录 ([dns.zones] · {count})"))
+                            SharedString::from(if is_phone {
+                                format!("自定义 DNS 区域与记录 ({count})")
+                            } else {
+                                format!("自定义 DNS 区域与记录 ([dns.zones] · {count})")
+                            })
                         })
                         .text_size(px(font_size::CAPTION))
                         .font_weight(FontWeight::MEDIUM)
@@ -2217,12 +2428,47 @@ fn routing_section(store: AppStore, is_phone: bool) -> AnyElement {
     });
     let local_subs_memo = computed(move || store.local_subnets.get());
 
+    let add_proxy_action = move || {
+        if is_ro() {
+            return;
+        }
+        let cidr = new_cidr.get_untracked().trim().to_string();
+        if cidr.is_empty() {
+            return;
+        }
+        let mapped = new_mapped.get_untracked().trim().to_string();
+        let allow: Vec<String> = new_allow
+            .get_untracked()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        store.update_draft(|d| {
+            d.proxy_networks.push(ProxyNetworkConfig {
+                cidr,
+                mapped_cidr: (!mapped.is_empty()).then_some(mapped),
+                allow,
+            });
+        });
+        new_cidr.set(String::new());
+        new_mapped.set(String::new());
+        new_allow.set(String::new());
+    };
+
     let proxy_card = section_card(
-        "子网代理与 CIDR 映射 (proxy_network)",
-        Some((
-            "子网代理 CIDR 映射",
-            "将本机可达的局域网段（如 192.168.10.0/24）共享给其他节点，并可选映射为不冲突的目标网段（real -> mapped）。",
-        )),
+        if is_phone {
+            "子网代理与 CIDR 映射"
+        } else {
+            "子网代理与 CIDR 映射 (proxy_network)"
+        },
+        if is_phone {
+            None
+        } else {
+            Some((
+                "子网代理 CIDR 映射",
+                "将本机可达的局域网段（如 192.168.10.0/24）共享给其他节点，并可选映射为不冲突的目标网段（real -> mapped）。",
+            ))
+        },
         view()
             .w_full()
             .gap(px(10.0))
@@ -2298,7 +2544,49 @@ fn routing_section(store: AppStore, is_phone: bool) -> AnyElement {
                     col.into_element()
                 })
             }))
-            .child(
+            .child(if is_phone {
+                view()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(app_input(
+                        move || SharedString::from(new_cidr.get()),
+                        "真实 CIDR (192.168.10.0/24)",
+                        is_ro,
+                        true,
+                        move |v| new_cidr.set(v),
+                    ))
+                    .child(app_input(
+                        move || SharedString::from(new_mapped.get()),
+                        "映射 CIDR（可选 10.20.10.0/24）",
+                        is_ro,
+                        true,
+                        move |v| new_mapped.set(v),
+                    ))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                app_input(
+                                    move || SharedString::from(new_allow.get()),
+                                    "允许分组（逗号分隔，可选）",
+                                    is_ro,
+                                    true,
+                                    move |v| new_allow.set(v),
+                                )
+                                .flex_1(),
+                            )
+                            .child(app_button_icon(
+                                ButtonKind::Default,
+                                ButtonSize::Md,
+                                Icon::Plus,
+                                "添加",
+                                add_proxy_action,
+                            )),
+                    )
+            } else {
                 view()
                     .w_full()
                     .flex_row()
@@ -2340,34 +2628,9 @@ fn routing_section(store: AppStore, is_phone: bool) -> AnyElement {
                         ButtonSize::Md,
                         Icon::Plus,
                         "添加",
-                        move || {
-                            if is_ro() {
-                                return;
-                            }
-                            let cidr = new_cidr.get_untracked().trim().to_string();
-                            if cidr.is_empty() {
-                                return;
-                            }
-                            let mapped = new_mapped.get_untracked().trim().to_string();
-                            let allow: Vec<String> = new_allow
-                                .get_untracked()
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            store.update_draft(|d| {
-                                d.proxy_networks.push(ProxyNetworkConfig {
-                                    cidr,
-                                    mapped_cidr: (!mapped.is_empty()).then_some(mapped),
-                                    allow,
-                                });
-                            });
-                            new_cidr.set(String::new());
-                            new_mapped.set(String::new());
-                            new_allow.set(String::new());
-                        },
-                    )),
-            )
+                        add_proxy_action,
+                    ))
+            })
             .child(dynamic(move || {
                 let subs = local_subs_memo.get();
                 untracked(move || {
@@ -2414,14 +2677,22 @@ fn routing_section(store: AppStore, is_phone: bool) -> AnyElement {
     );
 
     let manual_exit_card = section_card(
-        "手动路由覆盖与出口节点 (Exit Nodes)",
+        if is_phone {
+            "手动路由覆盖与出口节点"
+        } else {
+            "手动路由覆盖与出口节点 (Exit Nodes)"
+        },
         None,
         view()
             .w_full()
             .gap(px(10.0))
             .child(form_bool(
                 is_phone,
-                "手动路由表覆盖 (manual_routes)",
+                if is_phone {
+                    "手动路由表覆盖"
+                } else {
+                    "手动路由表覆盖 (manual_routes)"
+                },
                 Some(SharedString::from(
                     "开启后将覆盖自动下发的子网代理与 WireGuard 路由",
                 )),
@@ -2502,7 +2773,11 @@ fn routing_section(store: AppStore, is_phone: bool) -> AnyElement {
             .child(hairline())
             .child(form_bool(
                 is_phone,
-                "允许本机作为出口节点 (enable_exit_node)",
+                if is_phone {
+                    "允许本机作为出口节点"
+                } else {
+                    "允许本机作为出口节点 (enable_exit_node)"
+                },
                 Some(SharedString::from("允许其他对端通过本机访问外部互联网")),
                 move || {
                     store
@@ -2618,7 +2893,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             .gap(px(12.0))
             .child(form_bool(
                 is_phone,
-                "端到端流量加密 (enable_encryption)",
+                if is_phone {
+                    "端到端流量加密"
+                } else {
+                    "端到端流量加密 (enable_encryption)"
+                },
                 Some(SharedString::from("关闭时禁用加密算法选择，所有节点流量将以明文传输")),
                 enc_on,
                 is_ro,
@@ -2635,7 +2914,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
                 },
             ))
             .child(field_row(
-                "加密算法 (encryption_algorithm)",
+                if is_phone {
+                    "加密算法"
+                } else {
+                    "加密算法 (encryption_algorithm)"
+                },
                 None,
                 app_select(
                     EncryptionAlgorithm::ALL
@@ -2661,7 +2944,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
                 ),
             ))
             .child(field_row(
-                "数据压缩算法 (data_compress_algo)",
+                if is_phone {
+                    "数据压缩算法"
+                } else {
+                    "数据压缩算法 (data_compress_algo)"
+                },
                 None,
                 app_select(
                     vec![
@@ -2689,7 +2976,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "私有隔离模式 (private_mode)",
+                if is_phone {
+                    "私有隔离模式"
+                } else {
+                    "私有隔离模式 (private_mode)"
+                },
                 Some(SharedString::from("拒绝不同网络名节点通过本机进行公共中继")),
                 move || {
                     store
@@ -2750,7 +3041,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "UDP 打洞 (enable_udp_hole_punching)",
+                if is_phone {
+                    "UDP 打洞"
+                } else {
+                    "UDP 打洞 (enable_udp_hole_punching)"
+                },
                 None,
                 move || store.editor_draft.get().map(|d| d.flags.enable_udp_hole_punching).unwrap_or(true),
                 move || is_ro() || p2p_disabled(),
@@ -2758,7 +3053,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "TCP 打洞 (enable_tcp_hole_punching)",
+                if is_phone {
+                    "TCP 打洞"
+                } else {
+                    "TCP 打洞 (enable_tcp_hole_punching)"
+                },
                 None,
                 move || store.editor_draft.get().map(|d| d.flags.enable_tcp_hole_punching).unwrap_or(true),
                 move || is_ro() || p2p_disabled(),
@@ -2766,7 +3065,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "对称 NAT 打洞 (enable_sym_hole_punching)",
+                if is_phone {
+                    "对称 NAT 打洞"
+                } else {
+                    "对称 NAT 打洞 (enable_sym_hole_punching)"
+                },
                 None,
                 move || store.editor_draft.get().map(|d| d.flags.enable_sym_hole_punching).unwrap_or(true),
                 move || is_ro() || p2p_disabled(),
@@ -2774,7 +3077,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "UPnP / NAT-PMP 端口映射 (enable_upnp)",
+                if is_phone {
+                    "UPnP / NAT-PMP 端口映射"
+                } else {
+                    "UPnP / NAT-PMP 端口映射 (enable_upnp)"
+                },
                 None,
                 move || store.editor_draft.get().map(|d| d.flags.enable_upnp).unwrap_or(true),
                 is_ro,
@@ -2782,7 +3089,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "延迟优先路由 (latency_first)",
+                if is_phone {
+                    "延迟优先路由"
+                } else {
+                    "延迟优先路由 (latency_first)"
+                },
                 Some(SharedString::from("优先选择 RTT 更低的中继路径而非绕远直连")),
                 move || store.editor_draft.get().map(|d| d.flags.latency_first).unwrap_or(false),
                 is_ro,
@@ -2791,7 +3102,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             .child(hairline())
             .child(form_bool(
                 is_phone,
-                "KCP TCP 代理加速 (enable_kcp_proxy)",
+                if is_phone {
+                    "KCP TCP 代理加速"
+                } else {
+                    "KCP TCP 代理加速 (enable_kcp_proxy)"
+                },
                 None,
                 move || store.editor_draft.get().map(|d| d.flags.enable_kcp_proxy).unwrap_or(false),
                 is_ro,
@@ -2799,7 +3114,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "QUIC TCP 代理加速 (enable_quic_proxy)",
+                if is_phone {
+                    "QUIC TCP 代理加速"
+                } else {
+                    "QUIC TCP 代理加速 (enable_quic_proxy)"
+                },
                 None,
                 move || store.editor_draft.get().map(|d| d.flags.enable_quic_proxy).unwrap_or(false),
                 is_ro,
@@ -2807,14 +3126,22 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "UDP 前向纠错 (enable_udp_fec)",
+                if is_phone {
+                    "UDP 前向纠错"
+                } else {
+                    "UDP 前向纠错 (enable_udp_fec)"
+                },
                 Some(SharedString::from("高丢包弱网环境下降低重传抖动")),
                 move || store.editor_draft.get().map(|d| d.flags.enable_udp_fec).unwrap_or(false),
                 is_ro,
                 move |on| store.update_draft(|d| d.flags.enable_udp_fec = on),
             ))
             .child(field_row(
-                "中继网络白名单 (relay_network_whitelist)",
+                if is_phone {
+                    "中继网络白名单"
+                } else {
+                    "中继网络白名单 (relay_network_whitelist)"
+                },
                 None,
                 app_input(
                     move || {
@@ -3050,7 +3377,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "启用系统虚拟网卡 TUN (enable_tun)",
+                if is_phone {
+                    "使用系统虚拟网卡 (TUN)"
+                } else {
+                    "启用系统虚拟网卡 TUN (enable_tun)"
+                },
                 Some(SharedString::from("关闭即进入 no_tun 模式（仅提供 SOCKS5 / 中继）")),
                 move || store.editor_draft.get().map(|d| d.flags.enable_tun).unwrap_or(true),
                 is_ro,
@@ -3063,7 +3394,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
                     .gap(px(10.0))
                     .child(
                         field_row(
-                            "网卡名称 (dev_name)",
+                            if is_phone {
+                                "网卡名称"
+                            } else {
+                                "网卡名称 (dev_name)"
+                            },
                             None,
                             app_input(
                                 move || {
@@ -3084,58 +3419,70 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
                         .flex_1(),
                     )
                     .child(
-                        field_row(
+                        validated_field_row(
+                            store,
+                            "flags.mtu",
                             "MTU (400–1380)",
+                            true,
                             None,
-                            app_input(
-                                move || {
-                                    SharedString::from(
-                                        store
-                                            .editor_draft
-                                            .get()
-                                            .map(|d| d.flags.mtu.to_string())
-                                            .unwrap_or_else(|| "1380".to_string()),
-                                    )
-                                },
-                                "1380",
-                                is_ro,
-                                true,
-                                move |v| {
-                                    if let Ok(m) = v.trim().parse::<u32>() {
-                                        store.update_draft(|d| d.flags.mtu = m);
-                                    }
-                                },
-                            ),
+                            move || {
+                                SharedString::from(
+                                    store
+                                        .editor_draft
+                                        .get()
+                                        .map(|d| d.flags.mtu.to_string())
+                                        .unwrap_or_else(|| "1380".to_string()),
+                                )
+                            },
+                            "必填，400–1380，默认 1380",
+                            is_ro,
+                            true,
+                            Some("editor-mtu-input"),
+                            move |v| {
+                                if let Ok(m) = v.trim().parse::<u32>() {
+                                    store.update_draft(|d| d.flags.mtu = m);
+                                }
+                            },
                         )
-                        .w(px(140.0)),
+                        .w(px(if is_phone { 124.0 } else { 156.0 })),
                     ),
             )
-            .child(field_row(
-                "本地 SOCKS5 代理监听 (socks5_proxy)",
+            .child(validated_field_row(
+                store,
+                "socks5_proxy",
+                if is_phone {
+                    "本地 SOCKS5 代理监听"
+                } else {
+                    "本地 SOCKS5 代理监听 (socks5_proxy)"
+                },
+                false,
                 None,
-                app_input(
-                    move || {
-                        SharedString::from(
-                            store
-                                .editor_draft
-                                .get()
-                                .and_then(|d| d.socks5_proxy)
-                                .unwrap_or_default(),
-                        )
-                    },
-                    "socks5://127.0.0.1:1080（留空关闭）",
-                    is_ro,
-                    true,
-                    move |v| {
-                        store.update_draft(|d| {
-                            d.socks5_proxy = (!v.trim().is_empty()).then_some(v);
-                        })
-                    },
-                ),
+                move || {
+                    SharedString::from(
+                        store
+                            .editor_draft
+                            .get()
+                            .and_then(|d| d.socks5_proxy)
+                            .unwrap_or_default(),
+                    )
+                },
+                "选填，如 socks5://127.0.0.1:1080（留空关闭）",
+                is_ro,
+                true,
+                None,
+                move |v| {
+                    store.update_draft(|d| {
+                        d.socks5_proxy = (!v.trim().is_empty()).then_some(v);
+                    })
+                },
             ))
             .child(form_bool(
                 is_phone,
-                "用户态 TCP/IP 协议栈 (use_smoltcp)",
+                if is_phone {
+                    "用户态 TCP/IP 协议栈"
+                } else {
+                    "用户态 TCP/IP 协议栈 (use_smoltcp)"
+                },
                 Some(SharedString::from("免内核路由依赖，适合无 root 权限或容器环境")),
                 move || store.editor_draft.get().map(|d| d.flags.use_smoltcp).unwrap_or(false),
                 is_ro,
@@ -3143,7 +3490,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "由系统内核转发子网流量 (proxy_forward_by_system)",
+                if is_phone {
+                    "由系统内核转发子网流量"
+                } else {
+                    "由系统内核转发子网流量 (proxy_forward_by_system)"
+                },
                 Some(SharedString::from("将子网代理数据包交由 OS 路由表而非内置 NAT 转发")),
                 move || {
                     store
@@ -3157,7 +3508,11 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "绑定物理出口网卡 (bind_device)",
+                if is_phone {
+                    "绑定物理出口网卡"
+                } else {
+                    "绑定物理出口网卡 (bind_device)"
+                },
                 Some(SharedString::from("防止控制链路回环进入虚拟 TUN 网卡")),
                 move || store.editor_draft.get().map(|d| d.flags.bind_device).unwrap_or(true),
                 is_ro,
@@ -3165,13 +3520,77 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
             ))
             .child(form_bool(
                 is_phone,
-                "多线程引擎 (multi_thread)",
+                if is_phone {
+                    "多线程引擎"
+                } else {
+                    "多线程引擎 (multi_thread)"
+                },
                 Some(SharedString::from("iOS 网络扩展建议关闭或保持单线程以节约 50MB 内存")),
                 move || store.editor_draft.get().map(|d| d.flags.multi_thread).unwrap_or(true),
                 is_ro,
                 move |on| store.update_draft(|d| d.flags.multi_thread = on),
             ))
-            .child(
+            .child(if is_phone {
+                view()
+                    .w_full()
+                    .gap(px(12.0))
+                    .child(field_row(
+                        "工作线程数",
+                        None,
+                        app_input(
+                            move || {
+                                SharedString::from(
+                                    store
+                                        .editor_draft
+                                        .get()
+                                        .map(|d| d.flags.multi_thread_count.to_string())
+                                        .unwrap_or_else(|| "2".to_string()),
+                                )
+                            },
+                            "2",
+                            move || {
+                                is_ro()
+                                    || !store
+                                        .editor_draft
+                                        .get()
+                                        .map(|d| d.flags.multi_thread)
+                                        .unwrap_or(true)
+                            },
+                            true,
+                            move |v| {
+                                if let Ok(n) = v.trim().parse::<u32>() {
+                                    store.update_draft(|d| {
+                                        d.flags.multi_thread_count = n.clamp(1, 64);
+                                    });
+                                }
+                            },
+                        ),
+                    ))
+                    .child(field_row(
+                        "本机接收限速 (B/s)",
+                        None,
+                        app_input(
+                            move || {
+                                SharedString::from(
+                                    store
+                                        .editor_draft
+                                        .get()
+                                        .and_then(|d| d.flags.instance_recv_bps_limit)
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_default(),
+                                )
+                            },
+                            "留空不限速",
+                            is_ro,
+                            true,
+                            move |v| {
+                                store.update_draft(|d| {
+                                    d.flags.instance_recv_bps_limit = v.trim().parse::<u64>().ok();
+                                })
+                            },
+                        ),
+                    ))
+            } else {
                 view()
                     .w_full()
                     .flex_row()
@@ -3238,8 +3657,8 @@ fn transport_section(store: AppStore, is_phone: bool) -> AnyElement {
                             ),
                         )
                         .flex_1(),
-                    ),
-            )
+                    )
+            })
             .child(when(
                 move || caps.supports_socket_mark,
                 move || {
@@ -3605,7 +4024,11 @@ fn forwards_acl_section(store: AppStore, is_phone: bool) -> AnyElement {
     let acl_member_input = signal(String::new());
 
     let wg_card = section_card(
-        "WireGuard VPN 入口 (vpn_portal_config)",
+        if is_phone {
+            "WireGuard VPN 入口"
+        } else {
+            "WireGuard VPN 入口 (vpn_portal_config)"
+        },
         None,
         view()
             .w_full()
@@ -3632,29 +4055,90 @@ fn forwards_acl_section(store: AppStore, is_phone: bool) -> AnyElement {
                     view()
                         .w_full()
                         .gap(px(10.0))
-                        .child(
+                        .child(if is_phone {
+                            view()
+                                .w_full()
+                                .gap(px(10.0))
+                                .child(validated_field_row(
+                                    store,
+                                    "vpn_portal.wireguard_listen",
+                                    "监听地址",
+                                    true,
+                                    None,
+                                    move || {
+                                        SharedString::from(
+                                            store
+                                                .editor_draft
+                                                .get()
+                                                .map(|d| d.vpn_portal.wireguard_listen)
+                                                .unwrap_or_default(),
+                                        )
+                                    },
+                                    "必填，如 0.0.0.0:22022",
+                                    is_ro,
+                                    true,
+                                    None,
+                                    move |v| {
+                                        store.update_draft(|d| {
+                                            d.vpn_portal.wireguard_listen = v
+                                        })
+                                    },
+                                ))
+                                .child(field_row(
+                                    "公网 / DDNS 覆盖端点",
+                                    None,
+                                    app_input(
+                                        move || {
+                                            SharedString::from(
+                                                store
+                                                    .editor_draft
+                                                    .get()
+                                                    .and_then(|d| {
+                                                        d.vpn_portal.external_endpoint_override
+                                                    })
+                                                    .unwrap_or_default(),
+                                            )
+                                        },
+                                        "选填，如 vpn.example.com:22022",
+                                        is_ro,
+                                        true,
+                                        move |v| {
+                                            store.update_draft(|d| {
+                                                d.vpn_portal.external_endpoint_override =
+                                                    (!v.trim().is_empty()).then_some(v);
+                                            })
+                                        },
+                                    ),
+                                ))
+                        } else {
                             view()
                                 .flex_row()
                                 .gap(px(10.0))
                                 .child(
-                                    field_row(
+                                    validated_field_row(
+                                        store,
+                                        "vpn_portal.wireguard_listen",
                                         "监听地址 (wireguard_listen)",
+                                        true,
                                         None,
-                                        app_input(
-                                            move || {
-                                                SharedString::from(
-                                                    store
-                                                        .editor_draft
-                                                        .get()
-                                                        .map(|d| d.vpn_portal.wireguard_listen)
-                                                        .unwrap_or_default(),
-                                                )
-                                            },
-                                            "0.0.0.0:22022",
-                                            is_ro,
-                                            true,
-                                            move |v| store.update_draft(|d| d.vpn_portal.wireguard_listen = v),
-                                        ),
+                                        move || {
+                                            SharedString::from(
+                                                store
+                                                    .editor_draft
+                                                    .get()
+                                                    .map(|d| d.vpn_portal.wireguard_listen)
+                                                    .unwrap_or_default(),
+                                            )
+                                        },
+                                        "必填，如 0.0.0.0:22022",
+                                        is_ro,
+                                        true,
+                                        None,
+                                        move |v| {
+                                            store.update_draft(|d| {
+                                                d.vpn_portal.wireguard_listen = v
+                                            })
+                                        },
                                     )
                                     .flex_1(),
                                 )
@@ -3668,11 +4152,13 @@ fn forwards_acl_section(store: AppStore, is_phone: bool) -> AnyElement {
                                                     store
                                                         .editor_draft
                                                         .get()
-                                                        .and_then(|d| d.vpn_portal.external_endpoint_override)
+                                                        .and_then(|d| {
+                                                            d.vpn_portal.external_endpoint_override
+                                                        })
                                                         .unwrap_or_default(),
                                                 )
                                             },
-                                            "vpn.example.com:22022",
+                                            "选填，如 vpn.example.com:22022",
                                             is_ro,
                                             true,
                                             move |v| {
@@ -3684,8 +4170,8 @@ fn forwards_acl_section(store: AppStore, is_phone: bool) -> AnyElement {
                                         ),
                                     )
                                     .flex_1(),
-                                ),
-                        )
+                                )
+                        })
                         .child(
                             view()
                                 .flex_row()
@@ -3731,8 +4217,37 @@ fn forwards_acl_section(store: AppStore, is_phone: bool) -> AnyElement {
         })
     });
 
+    let add_pf_action = move || {
+        if is_ro() {
+            return;
+        }
+        let bp = pf_bind_port.get_untracked().trim().parse::<u16>().unwrap_or(0);
+        let dp = pf_dst_port.get_untracked().trim().parse::<u16>().unwrap_or(0);
+        let dip = pf_dst_ip.get_untracked().trim().to_string();
+        if bp == 0 || dp == 0 || dip.is_empty() {
+            store.show_toast("pf-invalid", ToastKind::Warn, "请填写有效端口与目标 IP");
+            return;
+        }
+        let cmt = pf_comment.get_untracked().trim().to_string();
+        store.update_draft(|d| {
+            d.port_forwards.push(PortForwardConfig {
+                proto: pf_proto.get_untracked(),
+                bind_ip: "127.0.0.1".into(),
+                bind_port: bp,
+                dst_ip: dip,
+                dst_port: dp,
+                comment: (!cmt.is_empty()).then_some(cmt),
+            });
+        });
+        pf_comment.set(String::new());
+    };
+
     let pf_card = section_card(
-        "端口转发规则 (port_forward)",
+        if is_phone {
+            "端口转发规则"
+        } else {
+            "端口转发规则 (port_forward)"
+        },
         None,
         view()
             .w_full()
@@ -3808,7 +4323,82 @@ fn forwards_acl_section(store: AppStore, is_phone: bool) -> AnyElement {
                     col.into_element()
                 })
             }))
-            .child(
+            .child(if is_phone {
+                view()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(app_button(
+                                ButtonKind::Outline,
+                                ButtonSize::Sm,
+                                move || SharedString::from(pf_proto.get().as_str().to_uppercase()),
+                                move || {
+                                    pf_proto.update(|p| {
+                                        *p = match *p {
+                                            PortForwardProto::Tcp => PortForwardProto::Udp,
+                                            PortForwardProto::Udp => PortForwardProto::Tcp,
+                                        };
+                                    });
+                                },
+                            ))
+                            .child(
+                                app_input(
+                                    move || SharedString::from(pf_bind_port.get()),
+                                    "本机端口",
+                                    is_ro,
+                                    true,
+                                    move |v| pf_bind_port.set(v),
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                app_input(
+                                    move || SharedString::from(pf_dst_port.get()),
+                                    "目标端口",
+                                    is_ro,
+                                    true,
+                                    move |v| pf_dst_port.set(v),
+                                )
+                                .flex_1(),
+                            ),
+                    )
+                    .child(app_input(
+                        move || SharedString::from(pf_dst_ip.get()),
+                        "目标虚拟 IP (如 10.126.126.1)",
+                        is_ro,
+                        true,
+                        move |v| pf_dst_ip.set(v),
+                    ))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                app_input(
+                                    move || SharedString::from(pf_comment.get()),
+                                    "备注（可选）",
+                                    is_ro,
+                                    false,
+                                    move |v| pf_comment.set(v),
+                                )
+                                .flex_1(),
+                            )
+                            .child(app_button_icon(
+                                ButtonKind::Default,
+                                ButtonSize::Md,
+                                Icon::Plus,
+                                "添加",
+                                add_pf_action,
+                            )),
+                    )
+            } else {
                 view()
                     .w_full()
                     .flex_row()
@@ -3873,32 +4463,9 @@ fn forwards_acl_section(store: AppStore, is_phone: bool) -> AnyElement {
                         ButtonSize::Md,
                         Icon::Plus,
                         "添加",
-                        move || {
-                            if is_ro() {
-                                return;
-                            }
-                            let bp = pf_bind_port.get_untracked().trim().parse::<u16>().unwrap_or(0);
-                            let dp = pf_dst_port.get_untracked().trim().parse::<u16>().unwrap_or(0);
-                            let dip = pf_dst_ip.get_untracked().trim().to_string();
-                            if bp == 0 || dp == 0 || dip.is_empty() {
-                                store.show_toast("pf-invalid", ToastKind::Warn, "请填写有效端口与目标 IP");
-                                return;
-                            }
-                            let cmt = pf_comment.get_untracked().trim().to_string();
-                            store.update_draft(|d| {
-                                d.port_forwards.push(PortForwardConfig {
-                                    proto: pf_proto.get_untracked(),
-                                    bind_ip: "127.0.0.1".into(),
-                                    bind_port: bp,
-                                    dst_ip: dip,
-                                    dst_port: dp,
-                                    comment: (!cmt.is_empty()).then_some(cmt),
-                                });
-                            });
-                            pf_comment.set(String::new());
-                        },
-                    )),
-            ),
+                        add_pf_action,
+                    ))
+            }),
     );
 
     let acl_card = section_card(
@@ -3923,7 +4490,11 @@ fn forwards_acl_section(store: AppStore, is_phone: bool) -> AnyElement {
                         .w_full()
                         .gap(px(12.0))
                         .child(field_row(
-                            "入站默认动作 (default_inbound_action)",
+                            if is_phone {
+                                "入站默认动作"
+                            } else {
+                                "入站默认动作 (default_inbound_action)"
+                            },
                             None,
                             segmented_control(
                                 vec![
@@ -4574,15 +5145,21 @@ fn forwards_acl_section(store: AppStore, is_phone: bool) -> AnyElement {
         .into_element()
 }
 
-fn toml_section(store: AppStore, _is_phone: bool) -> AnyElement {
-    let ro = store
-        .editor_draft
-        .with_untracked(|d| d.as_ref().is_some_and(|c| c.permission.is_read_only()));
+fn toml_section(store: AppStore, is_phone: bool) -> AnyElement {
+    let ro = computed(move || {
+        store
+            .editor_draft
+            .with(|d| d.as_ref().is_some_and(|c| c.permission.is_read_only()))
+    });
     let toml_err_memo = computed(move || store.editor_toml_error.get());
 
-    card()
-        .p(px(14.0))
-        .gap(px(10.0))
+    let surface = if is_phone {
+        mobile_card().p(px(16.0)).gap(px(10.0))
+    } else {
+        card().p(px(14.0)).gap(px(10.0))
+    };
+
+    surface
         .child(
             view()
                 .flex_row()
@@ -4602,7 +5179,7 @@ fn toml_section(store: AppStore, _is_phone: bool) -> AnyElement {
                             ButtonKind::Default,
                             ButtonSize::Sm,
                             Icon::Copy,
-                            "复制 TOML",
+                            if is_phone { "复制" } else { "复制 TOML" },
                             move || {
                                 store.copy_text(
                                     store.editor_toml_text.get_untracked(),
@@ -4611,76 +5188,98 @@ fn toml_section(store: AppStore, _is_phone: bool) -> AnyElement {
                                 );
                             },
                         ))
-                        .child(app_button_icon(
-                            ButtonKind::Default,
-                            ButtonSize::Sm,
-                            Icon::Download,
-                            "导出 .toml",
+                        .child(when(
+                            move || !is_phone,
                             move || {
-                                let content = store.editor_toml_text.get_untracked();
-                                let default_name = store
-                                    .editor_draft
-                                    .get_untracked()
-                                    .map(|d| format!("{}.toml", d.instance_name))
-                                    .unwrap_or_else(|| "easytier.toml".to_string());
-                                store.spawn_app(async move {
-                                    if let Ok(Some(path)) = file_dialog()
-                                        .file_name(default_name)
-                                        .filter(FileFilter::new("TOML", ["toml"]))
-                                        .save_file()
-                                        .await
-                                        && std::fs::write(&path, content).is_ok()
-                                    {
-                                        store.show_toast(
-                                            "export-toml",
-                                            ToastKind::Success,
-                                            "已导出 .toml 文件",
-                                        );
-                                    }
-                                });
+                                app_button_icon(
+                                    ButtonKind::Default,
+                                    ButtonSize::Sm,
+                                    Icon::Download,
+                                    "导出 .toml",
+                                    move || {
+                                        let content = store.editor_toml_text.get_untracked();
+                                        let default_name = store
+                                            .editor_draft
+                                            .get_untracked()
+                                            .map(|d| format!("{}.toml", d.instance_name))
+                                            .unwrap_or_else(|| "easytier.toml".to_string());
+                                        store.spawn_app(async move {
+                                            if let Ok(Some(path)) = file_dialog()
+                                                .file_name(default_name)
+                                                .filter(FileFilter::new("TOML", ["toml"]))
+                                                .save_file()
+                                                .await
+                                                && std::fs::write(&path, content).is_ok()
+                                            {
+                                                store.show_toast(
+                                                    "export-toml",
+                                                    ToastKind::Success,
+                                                    "已导出 .toml 文件",
+                                                );
+                                            }
+                                        });
+                                    },
+                                )
                             },
                         )),
                 ),
         )
-        .child(dynamic(move || {
-            let err_opt = toml_err_memo.get();
-            untracked(move || {
-                if let Some(err) = err_opt {
-                    alert_banner(
-                        Tone::Error,
-                        SharedString::from(format!("TOML 语法错误：{err}")),
-                        None,
-                    )
-                    .into_element()
-                } else {
-                    view().into_element()
-                }
-            })
-        }))
-        .child(toml_editor_widget(store, ro, 460.0))
+        .child(when(
+            move || toml_err_memo.with(|e| e.is_some()),
+            move || {
+                alert_banner(
+                    Tone::Error,
+                    move || {
+                        let err = toml_err_memo.get().unwrap_or_default();
+                        SharedString::from(format!("TOML 语法错误：{err}"))
+                    },
+                    None,
+                )
+            },
+        ))
+        .child(toml_editor_widget(
+            store,
+            move || ro.get(),
+            if is_phone { 340.0 } else { 460.0 },
+        ))
         .into_element()
 }
 
-fn toml_editor_widget(store: AppStore, read_only: bool, height_pt: f32) -> View {
+fn toml_editor_widget(
+    store: AppStore,
+    read_only: impl IntoReactive<bool>,
+    height_pt: f32,
+) -> View {
+    let ro_rx = read_only.into_reactive();
+    let ro_for_ed = ro_rx.clone();
+    let ro_for_cb = ro_rx;
+    let has_toml_err = move || store.editor_toml_error.get().is_some();
+
     view()
         .w_full()
         .h(px(height_pt))
         .rounded(px(radius::INSET))
         .border_1()
-        .border_color(theme::border)
+        .border_color(move || {
+            if has_toml_err() {
+                theme::status_error()
+            } else {
+                theme::border()
+            }
+        })
         .bg(theme::surface_inset)
         .overflow_hidden()
         .child(
             code_editor()
                 .value(move || Some(SharedString::from(store.editor_toml_text.get())))
                 .language(Some(SharedString::from("toml")))
-                .read_only(read_only)
+                .read_only(move || ro_for_ed.get())
                 .line_numbers(true)
                 .soft_wrap(true)
                 .font_size(px(12.5))
                 .line_height(px(19.0))
                 .on_change(move |val: &SharedString| {
-                    if !read_only {
+                    if !ro_for_cb.get() {
                         store.update_editor_toml(val.to_string());
                     }
                 })
@@ -4690,8 +5289,153 @@ fn toml_editor_widget(store: AppStore, read_only: bool, height_pt: f32) -> View 
 }
 
 // ============================================================================
-// Layout Micro-Helpers
+// Layout & Validation Micro-Helpers
 // ============================================================================
+
+fn attempt_desktop_commit_save(store: AppStore, reconnect_now: bool) {
+    if store.editor_toml_error.get_untracked().is_some() {
+        store.request_save_editor();
+        return;
+    }
+    if let Some(draft) = store.editor_draft.get_untracked()
+        && !draft.validate(store.target_platform().os_hint()).is_valid()
+    {
+        store.request_save_editor();
+        return;
+    }
+    store.commit_editor_save(reconnect_now);
+}
+
+fn editor_has_error_prefix(store: AppStore, prefix: &'static str) -> bool {
+    store
+        .editor_field_errors
+        .with(|m| m.keys().any(|k| k.starts_with(prefix)))
+}
+
+fn first_editor_error_with_prefix(store: AppStore, prefix: &'static str) -> Option<String> {
+    store.editor_field_errors.with(|m| {
+        m.iter()
+            .find(|(k, _)| k.starts_with(prefix))
+            .map(|(_, v)| v.clone())
+    })
+}
+
+fn first_phone_subpage_for_errors(store: AppStore) -> Option<PhoneEditorPage> {
+    store.editor_field_errors.with_untracked(|errs| {
+        if errs.is_empty() {
+            return None;
+        }
+        // If any root-level Phone field has an error, stay on Root so the user sees it inline.
+        let has_root_err = errs.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "network_name"
+                    | "hostname"
+                    | "ipv4"
+                    | "dhcp_ipv4_cidr"
+                    | "ipv6"
+                    | "dhcp_ipv6_cidr"
+                    | "secure_mode.local_private_key"
+            )
+        });
+        if has_root_err {
+            return None;
+        }
+        if errs.keys().any(|k| k.starts_with("peers")) {
+            Some(PhoneEditorPage::Peers)
+        } else if errs.keys().any(|k| {
+            k.starts_with("proxy_networks")
+                || k.starts_with("routes")
+                || k.starts_with("exit_nodes")
+                || k.starts_with("dns")
+        }) {
+            Some(PhoneEditorPage::Routing)
+        } else if errs.keys().any(|k| {
+            k.starts_with("listeners")
+                || k.starts_with("mapped_listeners")
+                || k.starts_with("flags")
+                || k.starts_with("stun")
+        }) {
+            Some(PhoneEditorPage::Transport)
+        } else if errs.keys().any(|k| {
+            k.starts_with("port_forwards")
+                || k.starts_with("socks5_proxy")
+                || k.starts_with("vpn_portal")
+                || k.starts_with("acl")
+        }) {
+            Some(PhoneEditorPage::ForwardsAcl)
+        } else if errs.contains_key("toml") {
+            Some(PhoneEditorPage::Toml)
+        } else {
+            None
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validated_field_row(
+    store: AppStore,
+    field_key: &'static str,
+    label: &'static str,
+    required: bool,
+    help: Option<(&'static str, &'static str)>,
+    value: impl IntoReactive<SharedString>,
+    placeholder: &'static str,
+    disabled: impl IntoReactive<bool>,
+    monospace: bool,
+    test_id: Option<&'static str>,
+    on_change: impl Fn(String) + 'static,
+) -> View {
+    let trailing = help.map(|(ht, hb)| help_popover_trigger(ht, hb).into_element());
+    let err_for_field = move || store.editor_field_error(field_key).map(SharedString::from);
+    let err_for_inp = move || store.editor_field_error(field_key).map(SharedString::from);
+    let mut inp = app_validated_input(
+        value,
+        placeholder,
+        disabled,
+        monospace,
+        err_for_inp,
+        on_change,
+    );
+    if let Some(tid) = test_id {
+        inp = inp.test_id(tid);
+    }
+    app_form_field(label, required, trailing, err_for_field, inp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phone_validated_input_row(
+    store: AppStore,
+    field_key: &'static str,
+    label: &'static str,
+    required: bool,
+    value: impl IntoReactive<SharedString>,
+    placeholder: &'static str,
+    disabled: impl IntoReactive<bool>,
+    monospace: bool,
+    test_id: Option<&'static str>,
+    on_change: impl Fn(String) + 'static,
+) -> AnyElement {
+    let err_for_field = move || store.editor_field_error(field_key).map(SharedString::from);
+    let err_for_inp = move || store.editor_field_error(field_key).map(SharedString::from);
+    let mut inp = app_validated_input(
+        value,
+        placeholder,
+        disabled,
+        monospace,
+        err_for_inp,
+        on_change,
+    );
+    if let Some(tid) = test_id {
+        inp = inp.test_id(tid);
+    }
+    view()
+        .w_full()
+        .px(px(16.0))
+        .py(px(10.0))
+        .child(app_form_field(label, required, None, err_for_field, inp))
+        .into_element()
+}
 
 fn section_card(
     title: &'static str,
@@ -4738,7 +5482,7 @@ fn phone_input_row(
 ) -> AnyElement {
     view()
         .w_full()
-        .px(px(14.0))
+        .px(px(16.0))
         .py(px(10.0))
         .gap(px(6.0))
         .child(

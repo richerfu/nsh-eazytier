@@ -18,14 +18,15 @@ use nsh_core::picker::FilePickRequest;
 use nsh_core::prelude::*;
 
 use crate::platform::TargetPlatform;
-use crate::state::{AppStore, PhoneRoute, SettingsCategory, ToastKind};
+use crate::state::{AppStore, DiagnosticsSubTab, PhoneRoute, SettingsCategory, ToastKind};
 use crate::ui::theme::{
     self, AccentPreset, DeviceForm, Tone, apply_accent_preset, font_size, radius, space,
 };
 use crate::ui::{
     ButtonKind, ButtonSize, Icon, SegmentOption, alert_banner, app_button, app_button_icon,
-    app_checkbox, app_input, app_select, card, hairline, icon, inset_disclosure_row, inset_group,
-    kv_row, mobile_card, section_head, segmented_control, status_pill, switch_row,
+    app_button_loading, app_checkbox, app_input, app_select, card, hairline, icon,
+    inset_disclosure_row, inset_group, kv_row, loading_spinner, mobile_card, motion, section_head,
+    segmented_control, status_pill, switch_row,
 };
 
 const PREFS_SIDEBAR_W: f32 = 192.0;
@@ -85,6 +86,7 @@ pub fn desktop_preferences_content(store: AppStore) -> AnyElement {
                                     prefs_general_pane(store).into_element()
                                 }
                                 SettingsCategory::Engine => prefs_engine_pane(store).into_element(),
+                                SettingsCategory::Logs => prefs_logs_pane(store).into_element(),
                                 SettingsCategory::Privacy => {
                                     prefs_privacy_pane(store).into_element()
                                 }
@@ -112,12 +114,14 @@ fn prefs_sidebar_item(store: AppStore, cat: SettingsCategory) -> impl IntoElemen
     let glyph = match cat {
         SettingsCategory::General => Icon::Sliders,
         SettingsCategory::Engine => Icon::Server,
+        SettingsCategory::Logs => Icon::Terminal,
         SettingsCategory::Privacy => Icon::Shield,
         SettingsCategory::About => Icon::Info,
     };
     let tid = match cat {
         SettingsCategory::General => "prefs-cat-general",
         SettingsCategory::Engine => "prefs-cat-engine",
+        SettingsCategory::Logs => "prefs-cat-logs",
         SettingsCategory::Privacy => "prefs-cat-privacy",
         SettingsCategory::About => "prefs-cat-about",
     };
@@ -125,7 +129,12 @@ fn prefs_sidebar_item(store: AppStore, cat: SettingsCategory) -> impl IntoElemen
     button()
         .test_id(tid)
         .selected(move || active.get())
-        .on_press(move || store.settings_category.set(cat))
+        .on_press(move || {
+            if cat == SettingsCategory::Logs {
+                store.diag_sub_tab.set(DiagnosticsSubTab::Logs);
+            }
+            store.settings_category.set(cat);
+        })
         .w_full()
         .h(px(30.0))
         .px(px(9.0))
@@ -183,9 +192,29 @@ pub fn phone_split_tunnel_page(store: AppStore) -> AnyElement {
             view()
                 .w_full()
                 .p(px(space::PAGE_PHONE))
-                .pb(px(36.0))
+                .pb(move || px(safe_area().bottom.0 + 24.0))
                 .gap(px(space::SECTION_GAP))
                 .child(split_tunnel_section(store, true)),
+        )
+        .into_element()
+}
+
+/// Phone pushed Live Logs & Event Stream sub-page (`PhoneRoute::SettingsLogs`).
+pub fn phone_settings_logs_page(store: AppStore) -> AnyElement {
+    scroll()
+        .flex_1()
+        .w_full()
+        .bg(theme::mobile_bg)
+        .child(
+            view()
+                .w_full()
+                .p(px(space::PAGE_PHONE))
+                .pb(move || px(safe_area().bottom.0 + 24.0))
+                .gap(px(space::SECTION_GAP))
+                .child(crate::pages::diagnostics::logs_and_events_panel(
+                    store,
+                    DeviceForm::Phone,
+                )),
         )
         .into_element()
 }
@@ -200,7 +229,7 @@ pub fn phone_about_page(store: AppStore) -> AnyElement {
             view()
                 .w_full()
                 .p(px(space::PAGE_PHONE))
-                .pb(px(36.0))
+                .pb(move || px(safe_area().bottom.0 + 24.0))
                 .gap(px(space::SECTION_GAP))
                 .child(about_section(store, true)),
         )
@@ -254,7 +283,12 @@ fn grouped_card(rows: Vec<AnyElement>, is_phone: bool) -> View {
     for (idx, row) in rows.into_iter().enumerate() {
         container = container.child(row);
         if idx + 1 < count {
-            container = container.child(view().w_full().pl(px(14.0)).child(hairline()));
+            container = container.child(
+                view()
+                    .w_full()
+                    .pl(px(if is_phone { 16.0 } else { 14.0 }))
+                    .child(hairline()),
+            );
         }
     }
     container
@@ -694,47 +728,74 @@ fn prefs_engine_pane(store: AppStore) -> View {
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(app_button(
-                                        ButtonKind::Default,
-                                        ButtonSize::Sm,
-                                        "安装服务",
+                                    .child(
+                                        app_button(
+                                            ButtonKind::Default,
+                                            ButtonSize::Sm,
+                                            "安装服务",
+                                            move || {
+                                                store.run_service_op(ServiceOp::Install {
+                                                    config_dir: store
+                                                        .service_config_dir
+                                                        .get_untracked(),
+                                                    rpc_portal: store
+                                                        .settings
+                                                        .get_untracked()
+                                                        .rpc_portal,
+                                                    log_dir: store.service_log_dir.get_untracked(),
+                                                });
+                                            },
+                                        )
+                                        .disabled(move || store.service_op_loading.get()),
+                                    )
+                                    .child(
+                                        app_button(
+                                            ButtonKind::Default,
+                                            ButtonSize::Sm,
+                                            "启动",
+                                            move || store.run_service_op(ServiceOp::Start),
+                                        )
+                                        .disabled(move || store.service_op_loading.get()),
+                                    )
+                                    .child(
+                                        app_button(
+                                            ButtonKind::Default,
+                                            ButtonSize::Sm,
+                                            "停止",
+                                            move || store.run_service_op(ServiceOp::Stop),
+                                        )
+                                        .disabled(move || store.service_op_loading.get()),
+                                    )
+                                    .child(
+                                        app_button(
+                                            ButtonKind::Danger,
+                                            ButtonSize::Sm,
+                                            "卸载",
+                                            move || store.run_service_op(ServiceOp::Uninstall),
+                                        )
+                                        .disabled(move || store.service_op_loading.get()),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(when(
+                                        move || store.service_op_loading.get(),
+                                        move || loading_spinner(13.0, theme::status_info),
+                                    ))
+                                    .child(status_pill(
+                                        Tone::Neutral,
                                         move || {
-                                            store.run_service_op(ServiceOp::Install {
-                                                config_dir: store.service_config_dir.get_untracked(),
-                                                rpc_portal: store.settings.get_untracked().rpc_portal,
-                                                log_dir: store.service_log_dir.get_untracked(),
-                                            });
+                                            SharedString::from(format!(
+                                                "服务：{:?}",
+                                                store.service_status.get()
+                                            ))
                                         },
-                                    ))
-                                    .child(app_button(
-                                        ButtonKind::Default,
-                                        ButtonSize::Sm,
-                                        "启动",
-                                        move || store.run_service_op(ServiceOp::Start),
-                                    ))
-                                    .child(app_button(
-                                        ButtonKind::Default,
-                                        ButtonSize::Sm,
-                                        "停止",
-                                        move || store.run_service_op(ServiceOp::Stop),
-                                    ))
-                                    .child(app_button(
-                                        ButtonKind::Danger,
-                                        ButtonSize::Sm,
-                                        "卸载",
-                                        move || store.run_service_op(ServiceOp::Uninstall),
+                                        false,
                                     )),
                             )
-                            .child(status_pill(
-                                Tone::Neutral,
-                                move || {
-                                    SharedString::from(format!(
-                                        "服务：{:?}",
-                                        store.service_status.get()
-                                    ))
-                                },
-                                false,
-                            ))
                             .into_element(),
                     ],
                     false,
@@ -753,17 +814,20 @@ fn prefs_engine_pane(store: AppStore) -> View {
                 .child(
                     app_input(
                         move || SharedString::from(config_server_draft.get()),
-                        "udp://config-server.easytier.cn:22020/<user>",
+                        "如 udp://x.x.x.x:22020/用户名",
                         false,
                         true,
                         move |v| config_server_draft.set(v),
                     )
                     .w(px(210.0)),
                 )
-                .child(app_button(
+                .child(app_button_loading(
                     ButtonKind::Default,
                     ButtonSize::Md,
+                    None,
+                    store.config_server_loading,
                     "连接",
+                    "连接中…",
                     move || store.connect_config_server(config_server_draft.get_untracked()),
                 )),
         )
@@ -929,15 +993,94 @@ fn prefs_privacy_pane(store: AppStore) -> View {
         .child(backup_group)
 }
 
+fn prefs_logs_pane(store: AppStore) -> View {
+    view()
+        .w_full()
+        .gap(px(8.0))
+        .child(section_head(
+            move || SharedString::from(store.t("settings.cat.logs")),
+            None,
+        ))
+        .child(crate::pages::diagnostics::logs_and_events_panel(
+            store,
+            DeviceForm::Desktop,
+        ))
+}
+
+fn pad_logs_pane(store: AppStore) -> View {
+    view()
+        .w_full()
+        .gap(px(8.0))
+        .child(section_head(
+            move || SharedString::from(store.t("settings.cat.logs")),
+            None,
+        ))
+        .child(crate::pages::diagnostics::logs_and_events_panel(
+            store,
+            DeviceForm::Pad { landscape: true },
+        ))
+}
+
 fn prefs_about_pane(store: AppStore) -> View {
     about_section(store, false)
 }
 
 // ============================================================================
-// Pad Settings (Clean Centered Single Column)
+// Pad Settings (Clean Centered Category Bar + Single Column Pane)
 // ============================================================================
 
 fn pad_settings(store: AppStore) -> AnyElement {
+    let cat_id = |c: SettingsCategory| -> SharedString {
+        SharedString::from(match c {
+            SettingsCategory::General => "general",
+            SettingsCategory::Engine => "engine",
+            SettingsCategory::Logs => "logs",
+            SettingsCategory::Privacy => "privacy",
+            SettingsCategory::About => "about",
+        })
+    };
+
+    let cat_options: Vec<SegmentOption> = SettingsCategory::ALL
+        .iter()
+        .copied()
+        .map(|c| {
+            SegmentOption::new(cat_id(c), move || {
+                SharedString::from(store.t(c.title_key()))
+            })
+        })
+        .collect();
+
+    let category_bar = segmented_control(
+        cat_options,
+        move || cat_id(store.settings_category.get()),
+        true,
+        move |sel| {
+            let next = match sel.as_str() {
+                "engine" => SettingsCategory::Engine,
+                "logs" => SettingsCategory::Logs,
+                "privacy" => SettingsCategory::Privacy,
+                "about" => SettingsCategory::About,
+                _ => SettingsCategory::General,
+            };
+            if next == SettingsCategory::Logs {
+                store.diag_sub_tab.set(DiagnosticsSubTab::Logs);
+            }
+            store.settings_category.set(next);
+        },
+    )
+    .test_id("pad-settings-category-tabs");
+
+    let active_pane = dynamic(move || {
+        let cat = store.settings_category.get();
+        untracked(move || match cat {
+            SettingsCategory::General => prefs_general_pane(store).into_element(),
+            SettingsCategory::Engine => prefs_engine_pane(store).into_element(),
+            SettingsCategory::Logs => pad_logs_pane(store).into_element(),
+            SettingsCategory::Privacy => prefs_privacy_pane(store).into_element(),
+            SettingsCategory::About => prefs_about_pane(store).into_element(),
+        })
+    });
+
     scroll()
         .flex_1()
         .w_full()
@@ -953,312 +1096,865 @@ fn pad_settings(store: AppStore) -> AnyElement {
                     view()
                         .w_full()
                         .max_w(px(640.0))
-                        .gap(px(22.0))
-                        .child(prefs_general_pane(store))
-                        .child(prefs_engine_pane(store))
-                        .child(prefs_privacy_pane(store))
-                        .child(prefs_about_pane(store)),
+                        .gap(px(20.0))
+                        .child(category_bar)
+                        .child(active_pane),
                 ),
         )
         .into_element()
 }
 
 // ============================================================================
-// Phone Settings (100% Borderless 20pt Inset Grouped Cards)
+// Phone Settings — 1:1 `nsh-music` Level-1 Grouped List -> Level-2 Sub-Pages
+// (Zero `segmented_control` tabs on Phone Level-1 or Level-2; Radio `✓` lists)
 // ============================================================================
 
 fn phone_settings(store: AppStore) -> AnyElement {
     let caps = store.platform_caps();
-
-    let appearance_group = inset_group(
-        Some(SharedString::from("外观与语言")),
-        None,
-        vec![
-            view()
-                .w_full()
-                .px(px(14.0))
-                .py(px(12.0))
-                .gap(px(12.0))
-                .child(
-                    view()
-                        .w_full()
-                        .gap(px(6.0))
-                        .child(
-                            text("外观主题")
-                                .text_size(px(font_size::CAPTION))
-                                .text_color(theme::muted_fg),
-                        )
-                        .child(segmented_control(
-                            vec![
-                                SegmentOption::new("system", "跟随系统"),
-                                SegmentOption::new("light", "浅色"),
-                                SegmentOption::new("dark", "深色"),
-                            ],
-                            move || {
-                                SharedString::from(match store.settings.get().theme {
-                                    ThemeMode::System => "system",
-                                    ThemeMode::Light => "light",
-                                    ThemeMode::Dark => "dark",
-                                })
-                            },
-                            true,
-                            move |sel| {
-                                let next = match sel.as_ref() {
-                                    "light" => ThemeMode::Light,
-                                    "dark" => ThemeMode::Dark,
-                                    _ => ThemeMode::System,
-                                };
-                                store.update_settings(|s| s.theme = next);
-                            },
-                        )),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .gap(px(6.0))
-                        .child(
-                            text("强调色")
-                                .text_size(px(font_size::CAPTION))
-                                .text_color(theme::muted_fg),
-                        )
-                        .child(segmented_control(
-                            vec![
-                                SegmentOption::new("grass", "草绿"),
-                                SegmentOption::new("neutral", "中性"),
-                            ],
-                            move || {
-                                SharedString::from(if store.accent_citrus.get() {
-                                    "grass"
-                                } else {
-                                    "neutral"
-                                })
-                            },
-                            true,
-                            move |sel| {
-                                let grass = sel.as_ref() == "grass";
-                                store.accent_citrus.set(grass);
-                                apply_accent_preset(if grass {
-                                    AccentPreset::Grass
-                                } else {
-                                    AccentPreset::Neutral
-                                });
-                            },
-                        )),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .gap(px(6.0))
-                        .child(
-                            text("界面语言")
-                                .text_size(px(font_size::CAPTION))
-                                .text_color(theme::muted_fg),
-                        )
-                        .child(segmented_control(
-                            vec![
-                                SegmentOption::new("zh", "简体中文"),
-                                SegmentOption::new("en", "English"),
-                            ],
-                            move || {
-                                SharedString::from(match store.settings.get().language {
-                                    Language::ZhCn => "zh",
-                                    Language::EnUs => "en",
-                                })
-                            },
-                            true,
-                            move |sel| {
-                                let next = if sel.as_ref() == "en" {
-                                    Language::EnUs
-                                } else {
-                                    Language::ZhCn
-                                };
-                                store.update_settings(|s| s.language = next);
-                            },
-                        )),
-                )
-                .into_element(),
-        ],
-    );
-
-    let mut runtime_rows: Vec<AnyElement> = vec![
-        view()
-            .px(px(14.0))
-            .child(switch_row(
-                "Wi-Fi ↔ 5G 切网自动重连",
-                Some(SharedString::from("切网时自动保持系统隧道不闪烁")),
-                move || store.settings.get().harmony_network_watchdog,
-                false,
-                move |on| store.update_settings(|s| s.harmony_network_watchdog = on),
-            ))
-            .into_element(),
-    ];
-    if caps.supports_live_view {
-        runtime_rows.push(
-            view()
-                .px(px(14.0))
-                .child(switch_row(
-                    "HarmonyOS 实况窗",
-                    Some(SharedString::from("锁屏与胶囊实时显示上下行速率")),
-                    move || store.settings.get().harmony_live_view,
-                    false,
-                    move |on| store.update_settings(|s| s.harmony_live_view = on),
-                ))
-                .into_element(),
-        );
-    }
-    if caps.supports_app_split_tunnel {
-        runtime_rows.push(
-            inset_disclosure_row(
-                Some(Icon::Layers),
-                "应用分流",
-                move || {
-                    let st = store.settings.get().split_tunnel;
-                    SharedString::from(match st.mode {
-                        SplitTunnelMode::AllApps => "全部应用".to_string(),
-                        SplitTunnelMode::BypassSelected => {
-                            format!("绕过 {} 个", st.bundle_ids.len())
-                        }
-                        SplitTunnelMode::OnlySelected => {
-                            format!("仅代理 {} 个", st.bundle_ids.len())
-                        }
-                    })
-                },
-                move || store.push_phone_route(PhoneRoute::SplitTunnel),
-            )
-            .into_element(),
-        );
-    }
-    if caps.low_memory_ext_budget_mb.is_some() {
-        runtime_rows.push(
-            view()
-                .px(px(14.0))
-                .child(switch_row(
-                    "低内存网络扩展模式",
-                    Some(SharedString::from("限制日志缓冲以防系统回收扩展")),
-                    move || store.settings.get().ios_low_memory_mode,
-                    false,
-                    move |on| store.update_settings(|s| s.ios_low_memory_mode = on),
-                ))
-                .into_element(),
-        );
-    }
-
-    runtime_rows.push(
-        view()
-            .px(px(14.0))
-            .py(px(10.0))
-            .gap(px(6.0))
-            .child(
-                text("核心日志级别")
-                    .text_size(px(font_size::CAPTION))
-                    .text_color(theme::muted_fg),
-            )
-            .child(segmented_control(
-                vec![
-                    SegmentOption::new("off", "Off"),
-                    SegmentOption::new("error", "Err"),
-                    SegmentOption::new("warn", "Warn"),
-                    SegmentOption::new("info", "Info"),
-                    SegmentOption::new("debug", "Dbg"),
-                ],
-                move || {
-                    SharedString::from(match store.settings.get().core_log_level {
-                        LogLevel::Off => "off",
-                        LogLevel::Error => "error",
-                        LogLevel::Warn => "warn",
-                        LogLevel::Info => "info",
-                        LogLevel::Debug | LogLevel::Trace => "debug",
-                    })
-                },
-                true,
-                move |sel| {
-                    let lvl = match sel.as_ref() {
-                        "off" => LogLevel::Off,
-                        "error" => LogLevel::Error,
-                        "warn" => LogLevel::Warn,
-                        "debug" => LogLevel::Debug,
-                        _ => LogLevel::Info,
-                    };
-                    store.update_settings(|s| s.core_log_level = lvl);
-                },
-            ))
-            .into_element(),
-    );
-
-    let runtime_group = inset_group(
-        Some(SharedString::from("隧道与运行环境")),
-        Some(SharedString::from(format!(
-            "{} · {}",
-            store.target_platform().display_name(),
-            if caps.is_single_tunnel() {
-                "单活跃系统 VPN 隧道"
-            } else {
-                "多隧道并发"
-            }
-        ))),
-        runtime_rows,
-    );
-
-    let phone_backup_group = inset_group(
-        Some(SharedString::from("配置备份与恢复")),
-        None,
-        vec![
-            inset_disclosure_row(
-                Some(Icon::Download),
-                "导出全量备份 (JSON)",
-                "复制到剪贴板",
-                move || export_backup_action(store),
-            )
-            .into_element(),
-            inset_disclosure_row(
-                Some(Icon::Upload),
-                "导入备份文件 (JSON)",
-                "选择文件",
-                move || import_backup_action(store),
-            )
-            .into_element(),
-        ],
-    );
-
-    let privacy_about_group = inset_group(
-        Some(SharedString::from("隐私与关于")),
-        None,
-        vec![
-            view()
-                .px(px(14.0))
-                .child(switch_row(
-                    "隐私保险库",
-                    Some(SharedString::from("隐藏公网 IP、密钥与节点地址")),
-                    move || store.settings.get().privacy_vault,
-                    false,
-                    move |on| store.update_settings(|s| s.privacy_vault = on),
-                ))
-                .into_element(),
-            inset_disclosure_row(
-                Some(Icon::Info),
-                "关于 EasyTier",
-                format!("v0.1.0 · v{EASYTIER_COMPAT_VERSION}"),
-                move || store.push_phone_route(PhoneRoute::About),
-            )
-            .into_element(),
-        ],
-    );
+    let lang_memo = computed(move || store.language());
 
     scroll()
         .flex_1()
         .w_full()
         .bg(theme::mobile_bg)
-        .child(
-            view()
-                .w_full()
-                .p(px(space::PAGE_PHONE))
-                .pb(px(40.0))
-                .gap(px(20.0))
-                .child(appearance_group)
-                .child(runtime_group)
-                .child(phone_backup_group)
-                .child(privacy_about_group),
-        )
+        .child(dynamic(move || {
+            let is_zh = lang_memo.get() == Language::ZhCn;
+            untracked(move || {
+                let general_group = phone_settings_group(
+                    if is_zh { "常规" } else { "General" },
+                    None,
+                    vec![phone_settings_nav_row(
+                        "phone-settings-row-appearance",
+                        Icon::Sliders,
+                        Some(Tone::Connected),
+                        if is_zh {
+                            "外观与语言"
+                        } else {
+                            "Appearance & Language"
+                        },
+                        move || {
+                            let s = store.settings.get();
+                            let theme_lbl = match s.theme {
+                                ThemeMode::System => if is_zh { "跟随系统" } else { "System" },
+                                ThemeMode::Light => if is_zh { "浅色" } else { "Light" },
+                                ThemeMode::Dark => if is_zh { "深色" } else { "Dark" },
+                            };
+                            let accent_lbl = if store.accent_citrus.get() {
+                                if is_zh { "草绿" } else { "Grass" }
+                            } else if is_zh {
+                                "中性"
+                            } else {
+                                "Neutral"
+                            };
+                            let lang_lbl = match s.language {
+                                Language::ZhCn => "简体中文",
+                                Language::EnUs => "English",
+                            };
+                            SharedString::from(format!("{theme_lbl} · {accent_lbl} · {lang_lbl}"))
+                        },
+                        move || store.push_phone_route(PhoneRoute::SettingsAppearance),
+                    )],
+                );
+
+                let mut tunnel_rows = vec![phone_settings_nav_row(
+                    "phone-settings-row-tunnel",
+                    Icon::Server,
+                    Some(Tone::Info),
+                    if is_zh {
+                        "隧道与运行参数"
+                    } else {
+                        "Tunnel & Runtime"
+                    },
+                    move || {
+                        let s = store.settings.get();
+                        let lvl_lbl = match s.core_log_level {
+                            LogLevel::Off => if is_zh { "关闭" } else { "Off" },
+                            LogLevel::Error => if is_zh { "错误" } else { "Error" },
+                            LogLevel::Warn => if is_zh { "警告" } else { "Warn" },
+                            LogLevel::Info => if is_zh { "信息" } else { "Info" },
+                            LogLevel::Debug | LogLevel::Trace => {
+                                if is_zh { "调试" } else { "Debug" }
+                            }
+                        };
+                        let prefix = if s.harmony_network_watchdog {
+                            if is_zh {
+                                "自动重连"
+                            } else {
+                                "Auto-Reconnect"
+                            }
+                        } else if is_zh {
+                            "手动重连"
+                        } else {
+                            "Manual"
+                        };
+                        SharedString::from(if is_zh {
+                            format!("{prefix} · 日志: {lvl_lbl}")
+                        } else {
+                            format!("{prefix} · Log: {lvl_lbl}")
+                        })
+                    },
+                    move || store.push_phone_route(PhoneRoute::SettingsTunnel),
+                )];
+
+                if caps.supports_app_split_tunnel {
+                    tunnel_rows.push(phone_settings_nav_row(
+                        "phone-settings-row-split-tunnel",
+                        Icon::Layers,
+                        Some(Tone::Info),
+                        if is_zh {
+                            "应用分流"
+                        } else {
+                            "App Split Tunneling"
+                        },
+                        move || {
+                            let st = store.settings.get().split_tunnel;
+                            SharedString::from(match st.mode {
+                                SplitTunnelMode::AllApps => {
+                                    if is_zh { "全部应用" } else { "All Apps" }.to_string()
+                                }
+                                SplitTunnelMode::BypassSelected => {
+                                    if is_zh {
+                                        format!("绕过 {} 个", st.bundle_ids.len())
+                                    } else {
+                                        format!("Bypass {}", st.bundle_ids.len())
+                                    }
+                                }
+                                SplitTunnelMode::OnlySelected => {
+                                    if is_zh {
+                                        format!("仅代理 {} 个", st.bundle_ids.len())
+                                    } else {
+                                        format!("Only {}", st.bundle_ids.len())
+                                    }
+                                }
+                            })
+                        },
+                        move || store.push_phone_route(PhoneRoute::SplitTunnel),
+                    ));
+                }
+
+                let tunnel_footer = format!(
+                    "{} · {}",
+                    store.target_platform().display_name(),
+                    if caps.is_single_tunnel() {
+                        if is_zh {
+                            "单活跃系统 VPN 隧道"
+                        } else {
+                            "Single Active System VPN Tunnel"
+                        }
+                    } else if is_zh {
+                        "多隧道并发"
+                    } else {
+                        "Multi-Tunnel Concurrent"
+                    }
+                );
+
+                let tunnel_group = phone_settings_group(
+                    if is_zh {
+                        "网络与隧道"
+                    } else {
+                        "Network & Tunnel"
+                    },
+                    Some(SharedString::from(tunnel_footer)),
+                    tunnel_rows,
+                );
+
+                let security_group = phone_settings_group(
+                    if is_zh {
+                        "日志与数据"
+                    } else {
+                        "Logs & Data"
+                    },
+                    None,
+                    vec![
+                        phone_settings_nav_row(
+                            "phone-settings-row-logs",
+                            Icon::Terminal,
+                            Some(Tone::Info),
+                            if is_zh {
+                                "运行日志与事件"
+                            } else {
+                                "Logs & Events"
+                            },
+                            move || {
+                                let count = store.log_entries.with(|v| v.len());
+                                SharedString::from(if is_zh {
+                                    if count == 0 {
+                                        "实时日志与时间线".to_string()
+                                    } else {
+                                        format!("{count} 条日志")
+                                    }
+                                } else if count == 0 {
+                                    "Live stream".to_string()
+                                } else {
+                                    format!("{count} entries")
+                                })
+                            },
+                            move || store.push_phone_route(PhoneRoute::SettingsLogs),
+                        ),
+                        phone_settings_nav_row(
+                            "phone-settings-row-privacy",
+                            Icon::Shield,
+                            Some(Tone::Relay),
+                            if is_zh {
+                                "隐私与数据备份"
+                            } else {
+                                "Privacy & Backup"
+                            },
+                            move || {
+                                let vault = store.settings.get().privacy_vault;
+                                SharedString::from(if vault {
+                                    if is_zh {
+                                        "隐私保险库已开启"
+                                    } else {
+                                        "Privacy Vault On"
+                                    }
+                                } else if is_zh {
+                                    "备份与恢复"
+                                } else {
+                                    "Backup & Restore"
+                                })
+                            },
+                            move || store.push_phone_route(PhoneRoute::SettingsPrivacy),
+                        ),
+                    ],
+                );
+
+                let about_group = phone_settings_group(
+                    if is_zh { "关于" } else { "About" },
+                    None,
+                    vec![phone_settings_nav_row(
+                        "phone-settings-row-about",
+                        Icon::Info,
+                        None,
+                        if is_zh {
+                            "关于 EasyTier"
+                        } else {
+                            "About EasyTier"
+                        },
+                        move || SharedString::from("v0.1.0"),
+                        move || store.push_phone_route(PhoneRoute::About),
+                    )],
+                );
+
+                view()
+                    .test_id("phone-settings-list")
+                    .w_full()
+                    .px(px(space::PAGE_PHONE))
+                    .pt(px(8.0))
+                    .pb(px(24.0))
+                    .gap(px(18.0))
+                    .child(general_group)
+                    .child(tunnel_group)
+                    .child(security_group)
+                    .child(about_group)
+                    .into_element()
+            })
+        }))
+        .into_element()
+}
+
+fn phone_settings_group(
+    header: &'static str,
+    footer: Option<SharedString>,
+    rows: Vec<View>,
+) -> View {
+    let mut container = mobile_card();
+    let count = rows.len();
+    for (idx, row) in rows.into_iter().enumerate() {
+        container = container.child(row);
+        if idx + 1 < count {
+            container = container.child(view().w_full().pl(px(60.0)).child(hairline()));
+        }
+    }
+
+    let mut section = view()
+        .w_full()
+        .gap(px(6.0))
+        .child(section_head(header, None))
+        .child(container);
+    if let Some(foot) = footer {
+        section = section.child(
+            text(foot)
+                .px_1()
+                .text_size(px(font_size::CAPTION))
+                .text_color(theme::muted_fg),
+        );
+    }
+    section
+}
+
+fn phone_settings_nav_row(
+    test_id_str: &'static str,
+    glyph: Icon,
+    badge_tone: Option<Tone>,
+    title: &'static str,
+    value_label: impl Fn() -> SharedString + 'static,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let badge = view()
+        .size(px(32.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .border_curve(BorderCurve::Continuous)
+        .bg(move || match badge_tone {
+            Some(Tone::Connected) => theme::primary_tint(),
+            Some(tone) => theme::tone_colors(tone).1,
+            None => theme::surface_inset(),
+        })
+        .child(icon(glyph, 16.0, move || match badge_tone {
+            Some(Tone::Connected) => theme::accent_ink(),
+            Some(tone) => theme::tone_colors(tone).0,
+            None => theme::muted_fg(),
+        }));
+
+    view().w_full().child(
+        button()
+            .test_id(test_id_str)
+            .on_press(on_press)
+            .w_full()
+            .min_h(px(54.0))
+            .px_4()
+            .py_2p5()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .bg(theme::transparent)
+            .transition_colors()
+            .duration(move || motion::transition_ms(130.0))
+            .hover(|s| s.bg(theme::hover_wash))
+            .active(|s| s.bg(theme::press_wash))
+            .focus_visible(theme::focus_ring)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(badge)
+                    .child(
+                        text(title)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .number_of_lines(1)
+                            .text_size(px(font_size::BODY))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::fg),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        text(value_label)
+                            .number_of_lines(1)
+                            .text_size(px(12.5))
+                            .text_color(theme::muted_fg),
+                    )
+                    .child(icon(Icon::ChevronRight, 15.0, theme::text_faint)),
+            ),
+    )
+}
+
+fn phone_radio_option_row(
+    title: impl IntoReactive<SharedString>,
+    subtitle: Option<SharedString>,
+    selected: impl IntoReactive<bool>,
+    on_select: impl Fn() + 'static,
+) -> AnyElement {
+    let title_rx = title.into_reactive();
+    let sel_rx = selected.into_reactive();
+    let sel_check = sel_rx.clone();
+
+    let mut left = view().flex_1().min_w(px(0.0)).gap_0p5().child(
+        text(move || title_rx.get())
+            .number_of_lines(1)
+            .text_size(px(font_size::BODY))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::fg),
+    );
+    if let Some(sub) = subtitle {
+        left = left.child(
+            text(sub)
+                .text_size(px(font_size::CAPTION))
+                .text_color(theme::muted_fg),
+        );
+    }
+
+    button()
+        .role(Some(AccessibilityRole::Radio))
+        .selected(move || sel_rx.get())
+        .on_press(on_select)
+        .w_full()
+        .min_h(px(50.0))
+        .px_4()
+        .py_2p5()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .bg(theme::transparent)
+        .hover(|s| s.bg(theme::hover_wash))
+        .active(|s| s.bg(theme::press_wash))
+        .focus_visible(theme::focus_ring)
+        .child(left)
+        .child(when(
+            move || sel_check.get(),
+            move || icon(Icon::Check, 16.0, theme::accent_ink),
+        ))
+        .into_element()
+}
+
+/// Level-2 Phone pushed sub-page: Appearance Theme, Accent Color & Language (Radio `✓` groups).
+pub fn phone_settings_appearance_page(store: AppStore) -> AnyElement {
+    let lang_memo = computed(move || store.language());
+
+    scroll()
+        .flex_1()
+        .w_full()
+        .bg(theme::mobile_bg)
+        .child(dynamic(move || {
+            let is_zh = lang_memo.get() == Language::ZhCn;
+            untracked(move || {
+                let theme_group = inset_group(
+                    Some(SharedString::from(if is_zh {
+                        "外观主题"
+                    } else {
+                        "Appearance Theme"
+                    })),
+                    None,
+                    vec![
+                        phone_radio_option_row(
+                            if is_zh { "跟随系统" } else { "System" },
+                            None,
+                            move || store.settings.get().theme == ThemeMode::System,
+                            move || store.update_settings(|s| s.theme = ThemeMode::System),
+                        ),
+                        phone_radio_option_row(
+                            if is_zh { "浅色模式" } else { "Light Mode" },
+                            None,
+                            move || store.settings.get().theme == ThemeMode::Light,
+                            move || store.update_settings(|s| s.theme = ThemeMode::Light),
+                        ),
+                        phone_radio_option_row(
+                            if is_zh { "深色模式" } else { "Dark Mode" },
+                            None,
+                            move || store.settings.get().theme == ThemeMode::Dark,
+                            move || store.update_settings(|s| s.theme = ThemeMode::Dark),
+                        ),
+                    ],
+                );
+
+                let accent_group = inset_group(
+                    Some(SharedString::from(if is_zh {
+                        "主题强调色"
+                    } else {
+                        "Accent Color"
+                    })),
+                    None,
+                    vec![
+                        phone_radio_option_row(
+                            if is_zh {
+                                "NSH 草绿"
+                            } else {
+                                "NSH Grass-Green"
+                            },
+                            Some(SharedString::from(if is_zh {
+                                "活力清新品牌主色"
+                            } else {
+                                "Default NSH Grass-Green accent"
+                            })),
+                            move || store.accent_citrus.get(),
+                            move || {
+                                store.accent_citrus.set(true);
+                                apply_accent_preset(AccentPreset::Grass);
+                            },
+                        ),
+                        phone_radio_option_row(
+                            if is_zh {
+                                "极简中性"
+                            } else {
+                                "Minimal Neutral"
+                            },
+                            Some(SharedString::from(if is_zh {
+                                "低饱和度石墨墨色"
+                            } else {
+                                "Monochrome graphite ink"
+                            })),
+                            move || !store.accent_citrus.get(),
+                            move || {
+                                store.accent_citrus.set(false);
+                                apply_accent_preset(AccentPreset::Neutral);
+                            },
+                        ),
+                    ],
+                );
+
+                let language_group = inset_group(
+                    Some(SharedString::from(if is_zh {
+                        "界面语言"
+                    } else {
+                        "Language"
+                    })),
+                    None,
+                    vec![
+                        phone_radio_option_row(
+                            "简体中文",
+                            None,
+                            move || store.settings.get().language == Language::ZhCn,
+                            move || store.update_settings(|s| s.language = Language::ZhCn),
+                        ),
+                        phone_radio_option_row(
+                            "English",
+                            None,
+                            move || store.settings.get().language == Language::EnUs,
+                            move || store.update_settings(|s| s.language = Language::EnUs),
+                        ),
+                    ],
+                );
+
+                view()
+                    .w_full()
+                    .p(px(space::PAGE_PHONE))
+                    .pb(move || px(safe_area().bottom.0 + 24.0))
+                    .gap(px(18.0))
+                    .child(theme_group)
+                    .child(accent_group)
+                    .child(language_group)
+                    .into_element()
+            })
+        }))
+        .into_element()
+}
+
+/// Level-2 Phone pushed sub-page: Tunnel Watchdog, Live View, Config Server & Core Log Level.
+pub fn phone_settings_tunnel_page(store: AppStore) -> AnyElement {
+    let caps = store.platform_caps();
+    let config_server_draft = signal(store.settings.get_untracked().config_server_url);
+    let lang_memo = computed(move || store.language());
+
+    scroll()
+        .flex_1()
+        .w_full()
+        .bg(theme::mobile_bg)
+        .child(dynamic(move || {
+            let is_zh = lang_memo.get() == Language::ZhCn;
+            untracked(move || {
+                let mut integration_rows: Vec<AnyElement> = vec![
+                    view()
+                        .px(px(16.0))
+                        .child(switch_row(
+                            if is_zh {
+                                "Wi-Fi / 5G 切网自动重连"
+                            } else {
+                                "Auto-Reconnect on Wi-Fi / 5G"
+                            },
+                            Some(SharedString::from(if is_zh {
+                                "切网时自动保持系统隧道不闪烁"
+                            } else {
+                                "Keep system tunnel alive seamlessly across handoffs"
+                            })),
+                            move || store.settings.get().harmony_network_watchdog,
+                            false,
+                            move |on| store.update_settings(|s| s.harmony_network_watchdog = on),
+                        ))
+                        .into_element(),
+                ];
+
+                if caps.supports_live_view {
+                    integration_rows.push(
+                        view()
+                            .px(px(16.0))
+                            .child(switch_row(
+                                if is_zh {
+                                    "HarmonyOS 实况窗"
+                                } else {
+                                    "HarmonyOS Live View"
+                                },
+                                Some(SharedString::from(if is_zh {
+                                    "锁屏与胶囊实时显示上下行速率"
+                                } else {
+                                    "Show live RX/TX throughput on lock screen & capsule"
+                                })),
+                                move || store.settings.get().harmony_live_view,
+                                false,
+                                move |on| store.update_settings(|s| s.harmony_live_view = on),
+                            ))
+                            .into_element(),
+                    );
+                }
+
+                if caps.low_memory_ext_budget_mb.is_some() {
+                    integration_rows.push(
+                        view()
+                            .px(px(16.0))
+                            .child(switch_row(
+                                if is_zh {
+                                    "低内存网络扩展模式"
+                                } else {
+                                    "Low-Memory Extension Mode"
+                                },
+                                Some(SharedString::from(if is_zh {
+                                    "限制日志缓冲以防系统回收扩展"
+                                } else {
+                                    "Cap log buffer to stay within extension memory limit"
+                                })),
+                                move || store.settings.get().ios_low_memory_mode,
+                                false,
+                                move |on| store.update_settings(|s| s.ios_low_memory_mode = on),
+                            ))
+                            .into_element(),
+                    );
+                }
+
+                integration_rows.push(
+                    view()
+                        .w_full()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text(if is_zh {
+                                        "配置服务器 (Web)"
+                                    } else {
+                                        "Config Server (Web)"
+                                    })
+                                    .text_size(px(font_size::BODY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::fg),
+                                )
+                                .child(status_pill(
+                                    move || {
+                                        if store.web_client_connected.get() {
+                                            Tone::Connected
+                                        } else {
+                                            Tone::Neutral
+                                        }
+                                    },
+                                    move || {
+                                        SharedString::from(if store.web_client_connected.get() {
+                                            if is_zh { "已绑定" } else { "Connected" }
+                                        } else if is_zh {
+                                            "未绑定"
+                                        } else {
+                                            "Not Linked"
+                                        })
+                                    },
+                                    true,
+                                )),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    app_input(
+                                        move || SharedString::from(config_server_draft.get()),
+                                        if is_zh {
+                                            "如 udp://x.x.x.x:22020/用户名"
+                                        } else {
+                                            "e.g. udp://host:22020/username"
+                                        },
+                                        false,
+                                        true,
+                                        move |v| config_server_draft.set(v),
+                                    )
+                                    .flex_1(),
+                                )
+                                .child(app_button_loading(
+                                    ButtonKind::Primary,
+                                    ButtonSize::Md,
+                                    None,
+                                    store.config_server_loading,
+                                    if is_zh { "连接" } else { "Connect" },
+                                    if is_zh { "连接中…" } else { "Connecting…" },
+                                    move || {
+                                        store.connect_config_server(
+                                            config_server_draft.get_untracked(),
+                                        );
+                                    },
+                                )),
+                        )
+                        .into_element(),
+                );
+
+                let integration_group = inset_group(
+                    Some(SharedString::from(if is_zh {
+                        "连接保持与系统集成"
+                    } else {
+                        "Connection & System Integration"
+                    })),
+                    None,
+                    integration_rows,
+                );
+
+                let log_levels: [(LogLevel, &'static str, &'static str); 5] = [
+                    (LogLevel::Off, "关闭", "Off"),
+                    (LogLevel::Error, "错误", "Error"),
+                    (LogLevel::Warn, "警告", "Warn"),
+                    (LogLevel::Info, "信息", "Info"),
+                    (LogLevel::Debug, "调试", "Debug"),
+                ];
+                let log_rows: Vec<AnyElement> = log_levels
+                    .into_iter()
+                    .map(|(lvl, zh_lbl, en_lbl)| {
+                        phone_radio_option_row(
+                            if is_zh { zh_lbl } else { en_lbl },
+                            None,
+                            move || {
+                                let cur = store.settings.get().core_log_level;
+                                if lvl == LogLevel::Debug {
+                                    matches!(cur, LogLevel::Debug | LogLevel::Trace)
+                                } else {
+                                    cur == lvl
+                                }
+                            },
+                            move || store.update_settings(|s| s.core_log_level = lvl),
+                        )
+                    })
+                    .collect();
+
+                let log_group = inset_group(
+                    Some(SharedString::from(if is_zh {
+                        "核心日志级别"
+                    } else {
+                        "Core Log Level"
+                    })),
+                    None,
+                    log_rows,
+                );
+
+                view()
+                    .w_full()
+                    .p(px(space::PAGE_PHONE))
+                    .pb(move || px(safe_area().bottom.0 + 24.0))
+                    .gap(px(18.0))
+                    .child(integration_group)
+                    .child(log_group)
+                    .into_element()
+            })
+        }))
+        .into_element()
+}
+
+/// Level-2 Phone pushed sub-page: Privacy Vault & JSON Backup / Restore.
+pub fn phone_settings_privacy_page(store: AppStore) -> AnyElement {
+    let caps = store.platform_caps();
+    let lang_memo = computed(move || store.language());
+
+    scroll()
+        .flex_1()
+        .w_full()
+        .bg(theme::mobile_bg)
+        .child(dynamic(move || {
+            let is_zh = lang_memo.get() == Language::ZhCn;
+            untracked(move || {
+                let privacy_group = inset_group(
+                    Some(SharedString::from(if is_zh {
+                        "隐私保护"
+                    } else {
+                        "Privacy Protection"
+                    })),
+                    None,
+                    vec![
+                        view()
+                            .px(px(16.0))
+                            .child(switch_row(
+                                if is_zh {
+                                    "隐私保险库"
+                                } else {
+                                    "Privacy Vault"
+                                },
+                                Some(SharedString::from(if is_zh {
+                                    "隐藏公网 IP、密钥与节点地址"
+                                } else {
+                                    "Mask public IPs, secrets, and peer endpoints"
+                                })),
+                                move || store.settings.get().privacy_vault,
+                                false,
+                                move |on| store.update_settings(|s| s.privacy_vault = on),
+                            ))
+                            .into_element(),
+                    ],
+                );
+
+                let backup_group = inset_group(
+                    Some(SharedString::from(if is_zh {
+                        "配置备份与恢复"
+                    } else {
+                        "Backup & Restore"
+                    })),
+                    None,
+                    vec![
+                        inset_disclosure_row(
+                            Some(Icon::Download),
+                            if is_zh {
+                                "导出全量备份 (JSON)"
+                            } else {
+                                "Export Backup (JSON)"
+                            },
+                            if is_zh {
+                                "复制到剪贴板"
+                            } else {
+                                "Copy to Clipboard"
+                            },
+                            move || export_backup_action(store),
+                        )
+                        .into_element(),
+                        inset_disclosure_row(
+                            Some(Icon::Upload),
+                            if is_zh {
+                                "导入备份文件 (JSON)"
+                            } else {
+                                "Import Backup (JSON)"
+                            },
+                            if is_zh { "选择文件" } else { "Choose File" },
+                            move || import_backup_action(store),
+                        )
+                        .into_element(),
+                    ],
+                );
+
+                view()
+                    .w_full()
+                    .p(px(space::PAGE_PHONE))
+                    .pb(move || px(safe_area().bottom.0 + 24.0))
+                    .gap(px(18.0))
+                    .child(privacy_group)
+                    .child(when(
+                        move || caps.supports_dlp_anti_peep,
+                        move || {
+                            alert_banner(
+                                Tone::Info,
+                                move || {
+                                    SharedString::from(if store.anti_peep_active.get() {
+                                        "防窥保护已触发，敏感信息已自动遮罩。"
+                                    } else {
+                                        "HarmonyOS 防窥保护监听已就绪。"
+                                    })
+                                },
+                                None,
+                            )
+                        },
+                    ))
+                    .child(backup_group)
+                    .into_element()
+            })
+        }))
         .into_element()
 }
 
@@ -1269,11 +1965,117 @@ fn phone_settings(store: AppStore) -> AnyElement {
 fn split_tunnel_section(store: AppStore, is_phone: bool) -> View {
     let apps = store.list_installed_apps();
 
-    let mut content = if is_phone {
-        mobile_card().p(px(16.0)).gap(px(12.0))
-    } else {
-        card().p(px(14.0)).gap(px(12.0))
-    };
+    if is_phone {
+        let is_zh = store.language() == Language::ZhCn;
+        let mode_group = inset_group(
+            Some(SharedString::from(if is_zh {
+                "分流模式"
+            } else {
+                "Split Tunnel Mode"
+            })),
+            None,
+            vec![
+                phone_radio_option_row(
+                    if is_zh { "全部应用" } else { "All Apps" },
+                    Some(SharedString::from(if is_zh {
+                        "所有应用流量按路由表走虚拟专网"
+                    } else {
+                        "Route all app traffic through the virtual mesh"
+                    })),
+                    move || store.settings.get().split_tunnel.mode == SplitTunnelMode::AllApps,
+                    move || {
+                        store.update_settings(|s| s.split_tunnel.mode = SplitTunnelMode::AllApps)
+                    },
+                ),
+                phone_radio_option_row(
+                    if is_zh {
+                        "绕过所选应用"
+                    } else {
+                        "Bypass Selected Apps"
+                    },
+                    Some(SharedString::from(if is_zh {
+                        "勾选的应用直连物理网络，不经过 VPN"
+                    } else {
+                        "Checked apps bypass the VPN tunnel"
+                    })),
+                    move || {
+                        store.settings.get().split_tunnel.mode == SplitTunnelMode::BypassSelected
+                    },
+                    move || {
+                        store.update_settings(|s| {
+                            s.split_tunnel.mode = SplitTunnelMode::BypassSelected
+                        })
+                    },
+                ),
+                phone_radio_option_row(
+                    if is_zh {
+                        "仅代理所选应用"
+                    } else {
+                        "Only Selected Apps"
+                    },
+                    Some(SharedString::from(if is_zh {
+                        "仅勾选的应用接入虚拟专网"
+                    } else {
+                        "Only checked apps use the VPN tunnel"
+                    })),
+                    move || store.settings.get().split_tunnel.mode == SplitTunnelMode::OnlySelected,
+                    move || {
+                        store.update_settings(|s| {
+                            s.split_tunnel.mode = SplitTunnelMode::OnlySelected
+                        })
+                    },
+                ),
+            ],
+        );
+
+        let apps_list = when(
+            move || store.settings.get().split_tunnel.mode != SplitTunnelMode::AllApps,
+            move || {
+                let mut col = mobile_card().p(px(14.0)).gap(px(6.0));
+                for (bundle_id, display_name) in apps.clone() {
+                    let bid = bundle_id.clone();
+                    let bid_toggle = bundle_id.clone();
+                    col = col.child(app_checkbox(
+                        SharedString::from(display_name),
+                        Some(SharedString::from(bundle_id)),
+                        move || {
+                            store
+                                .settings
+                                .get()
+                                .split_tunnel
+                                .bundle_ids
+                                .contains(&bid)
+                        },
+                        false,
+                        move |checked| {
+                            let target = bid_toggle.clone();
+                            store.update_settings(|s| {
+                                if checked {
+                                    if !s.split_tunnel.bundle_ids.contains(&target) {
+                                        s.split_tunnel.bundle_ids.push(target);
+                                    }
+                                } else {
+                                    s.split_tunnel.bundle_ids.retain(|id| id != &target);
+                                }
+                            });
+                        },
+                    ));
+                }
+                view()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(section_head(
+                        if is_zh { "目标应用" } else { "Target Apps" },
+                        None,
+                    ))
+                    .child(col)
+            },
+        );
+
+        return view().w_full().gap(px(18.0)).child(mode_group).child(apps_list);
+    }
+
+    let mut content = card().p(px(14.0)).gap(px(12.0));
 
     content = content
         .child(segmented_control(
@@ -1344,29 +2146,97 @@ fn split_tunnel_section(store: AppStore, is_phone: bool) -> View {
 }
 
 fn about_section(store: AppStore, is_phone: bool) -> View {
+    let is_zh = store.language() == Language::ZhCn;
+    let brand_hero = (if is_phone {
+        mobile_card().relative().px(px(20.0)).py(px(22.0))
+    } else {
+        card().relative().overflow_hidden().px(px(20.0)).py(px(20.0))
+    })
+    .items_center()
+    .gap(px(8.0))
+    .child(
+        view()
+            .absolute()
+            .top(px(-70.0))
+            .right(px(-60.0))
+            .w(px(240.0))
+            .h(px(180.0))
+            .rounded_full()
+            .bg_radial()
+            .gradient_from(theme::hero_aura)
+            .gradient_to(theme::transparent)
+            .pointer_events(PointerEvents::None),
+    )
+    .child(
+        view()
+            .size(px(56.0))
+            .rounded(px(15.0))
+            .border_curve(BorderCurve::Continuous)
+            .bg(theme::primary_tint)
+            .border_1()
+            .border_color(theme::surface_line)
+            .items_center()
+            .justify_center()
+            .child(icon(Icon::Network, 25.0, theme::accent_ink)),
+    )
+    .child(
+        text("EasyTier")
+            .text_size(px(18.0))
+            .font_weight(FontWeight::BOLD)
+            .letter_spacing(px(-0.25))
+            .text_color(theme::fg),
+    )
+    .child(
+        text(if is_zh {
+            "去中心化加密异地组网与虚拟专网"
+        } else {
+            "Decentralized Encrypted Mesh VPN"
+        })
+        .text_size(px(font_size::CAPTION))
+        .text_color(theme::muted_fg),
+    )
+    .child(status_pill(
+        Tone::Connected,
+        SharedString::from(format!("GUI v0.1.0 · Core v{EASYTIER_COMPAT_VERSION}")),
+        true,
+    ));
+
+    let row_px = if is_phone { 16.0 } else { 14.0 };
     let rows: Vec<AnyElement> = vec![
         view()
-            .px(px(14.0))
+            .px(px(row_px))
             .py(px(4.0))
             .child(kv_row("EasyTier", "v0.1.0", true))
             .into_element(),
         view()
-            .px(px(14.0))
+            .px(px(row_px))
             .py(px(4.0))
-            .child(kv_row("核心版本", format!("v{EASYTIER_COMPAT_VERSION}"), true))
+            .child(kv_row(
+                if is_zh { "核心版本" } else { "Core Version" },
+                format!("v{EASYTIER_COMPAT_VERSION}"),
+                true,
+            ))
             .into_element(),
         view()
-            .px(px(14.0))
+            .px(px(row_px))
             .py(px(4.0))
-            .child(kv_row("当前平台", store.target_platform().display_name(), false))
+            .child(kv_row(
+                if is_zh { "当前平台" } else { "Platform" },
+                store.target_platform().display_name(),
+                false,
+            ))
             .into_element(),
         view()
-            .px(px(14.0))
+            .px(px(row_px))
             .py(px(4.0))
-            .child(kv_row("开源协议", "LGPL-3.0", false))
+            .child(kv_row(
+                if is_zh { "开源协议" } else { "License" },
+                "LGPL-3.0",
+                false,
+            ))
             .into_element(),
         view()
-            .px(px(14.0))
+            .px(px(row_px))
             .py(px(10.0))
             .flex_row()
             .flex_wrap()
@@ -1375,12 +2245,16 @@ fn about_section(store: AppStore, is_phone: bool) -> View {
                 ButtonKind::Default,
                 ButtonSize::Sm,
                 Icon::Refresh,
-                "检查更新",
+                if is_zh { "检查更新" } else { "Check Updates" },
                 move || {
                     store.show_toast(
                         "update-check",
                         ToastKind::Info,
-                        format!("当前已是最新版本 (v{EASYTIER_COMPAT_VERSION})"),
+                        if is_zh {
+                            format!("当前已是最新版本 (v{EASYTIER_COMPAT_VERSION})")
+                        } else {
+                            format!("EasyTier is up to date (v{EASYTIER_COMPAT_VERSION})")
+                        },
                     );
                 },
             ))
@@ -1388,7 +2262,7 @@ fn about_section(store: AppStore, is_phone: bool) -> View {
                 ButtonKind::Ghost,
                 ButtonSize::Sm,
                 Icon::ExternalLink,
-                "访问官网",
+                if is_zh { "访问官网" } else { "Website" },
                 move || {
                     store.spawn_app(async move {
                         let _ = open_url("https://easytier.cn").await;
@@ -1400,16 +2274,26 @@ fn about_section(store: AppStore, is_phone: bool) -> View {
 
     view()
         .w_full()
-        .gap(px(8.0))
-        .child(section_head("关于 EasyTier", None))
-        .child(grouped_card(rows, is_phone))
+        .gap(px(14.0))
+        .child(brand_hero)
+        .child(
+            view()
+                .w_full()
+                .gap(px(8.0))
+                .child(section_head(
+                    if is_zh {
+                        "关于 EasyTier"
+                    } else {
+                        "About EasyTier"
+                    },
+                    None,
+                ))
+                .child(grouped_card(rows, is_phone)),
+        )
 }
 
 fn export_backup_action(store: AppStore) {
-    let settings = store.settings.get_untracked();
-    let profiles = store.profiles.get_untracked();
-    let storage = ProfileStorage::default_app_dir();
-    if let Ok(json) = storage.export_backup_json(&settings, &profiles) {
+    if let Ok(json) = store.export_backup_json() {
         if os().is_desktop() {
             store.spawn_app(async move {
                 if let Ok(Some(path)) = file_dialog()

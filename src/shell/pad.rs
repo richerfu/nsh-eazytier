@@ -9,7 +9,7 @@
 
 use easytier_gui_core::Language;
 use nsh_base::{SheetEvent, button, sheet};
-use nsh_core::prelude::*;
+use nsh_core::{element::desktop::title_bar as title_bar_insets, prelude::*};
 
 use crate::{
     pages,
@@ -270,8 +270,17 @@ fn pad_expanded_sidebar(store: AppStore) -> View {
                     view()
                         .flex_row()
                         .items_center()
-                        .gap_1p5()
-                        .child(icon(Icon::Network, 16.0, theme::fg))
+                        .gap_2()
+                        .child(
+                            view()
+                                .size(px(22.0))
+                                .rounded(px(6.5))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(theme::primary_tint)
+                                .items_center()
+                                .justify_center()
+                                .child(icon(Icon::Network, 13.0, theme::accent_ink)),
+                        )
                         .child(
                             text(move || store.t("app.name"))
                                 .text_size(px(14.5))
@@ -465,7 +474,7 @@ fn pad_sidebar_nav_list(store: AppStore, close_drawer: Option<Signal<bool>>) -> 
                                     MenuAction::new(
                                         SharedString::from(store.t_untracked("action.rename")),
                                         move || {
-                                            store.active_modal.set(ModalKind::RenameProfile { id });
+                                            store.open_modal(ModalKind::RenameProfile { id });
                                         },
                                     )
                                     .icon(Icon::Edit),
@@ -481,8 +490,7 @@ fn pad_sidebar_nav_list(store: AppStore, close_drawer: Option<Signal<bool>>) -> 
                                         SharedString::from(store.t_untracked("action.delete")),
                                         move || {
                                             store
-                                                .active_modal
-                                                .set(ModalKind::DeleteConfirm { instance_id: id });
+                                                .open_modal(ModalKind::DeleteConfirm { instance_id: id });
                                         },
                                     )
                                     .icon(Icon::Trash)
@@ -514,9 +522,10 @@ fn pad_top_bar(store: AppStore, _form: DeviceForm) -> View {
         .test_id("pad-topbar")
         .w_full()
         .flex_shrink_0()
-        .pt(move || px(safe_area().top.0 + 4.0))
+        .pt(move || px(safe_area().top.0.max(title_bar_insets().top.0 * 0.25) + 4.0))
         .pb_2()
-        .px_4()
+        .pl_4()
+        .pr(move || px(title_bar_insets().right.0 + 16.0))
         .min_h(px(48.0))
         .bg(theme::bg)
         .border_b_1()

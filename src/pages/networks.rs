@@ -11,7 +11,8 @@
 //!   popover dismissals.
 
 use easytier_gui_core::{
-    ConnectionState, DhcpMode, HealthState, Language, NetworkConfig, RouteKind, RunningInstanceInfo,
+    ConnectionState, DhcpMode, HealthState, Language, NatType, NetworkConfig, RouteKind,
+    RunningInstanceInfo,
 };
 use nsh_base::button;
 use nsh_core::prelude::*;
@@ -22,11 +23,12 @@ use crate::state::{
 };
 use crate::ui::{
     ButtonKind, ButtonSize, DeviceForm, Elevation, Icon, MenuAction, Tone, alert_banner,
-    anchored_menu, app_button, app_button_icon, card, circular_aura_emblem, empty_state_v3,
-    fold_crease_bounds, font_size, format_rate_bps, format_uptime, hairline, hero_card_with_aura,
-    icon, icon_button, icon_reactive, inset_disclosure_row, inset_group, kv_row, mask_ip,
-    master_switch, meta_chip, mobile_card, mobile_hero_card_with_aura, mobile_pill_cta, mono_font,
-    radio_profile_row, radius, section_head, status_dot, status_pill, theme, throughput_chart,
+    anchored_menu, app_button, app_button_icon, app_button_loading, card, circular_aura_emblem,
+    empty_state_v3, fold_crease_bounds, font_size, format_bytes, format_rate_bps, format_uptime,
+    hairline, hero_card_with_aura, icon, icon_button, icon_reactive, inset_disclosure_row,
+    inset_group, kv_row, loading_spinner, mask_ip, master_switch, meta_chip, mobile_card,
+    mobile_hero_card_with_aura, mobile_pill_cta, mono_font, radio_profile_row, radius,
+    section_head, status_dot, status_pill, theme, throughput_chart,
 };
 use crate::ui::theme::Elevated;
 
@@ -448,6 +450,10 @@ fn render_phone_connection_details_body(store: AppStore, id: Uuid) -> AnyElement
         .w_full()
         .gap_4()
         .child(top_section)
+        .child(when(
+            move || is_connected.get(),
+            move || render_active_peers_section(store, id, 4, true),
+        ))
         .child(inset_group(
             Some(SharedString::from(if is_zh_init {
                 "隧道与加密"
@@ -500,83 +506,114 @@ fn render_first_launch_empty(store: AppStore, form: DeviceForm) -> View {
 
 fn build_quick_start_rows(store: AppStore, is_phone: bool) -> Vec<AnyElement> {
     let row_min_h = if is_phone { 56.0 } else { 52.0 };
-    let items = [
-        (
-            Icon::Globe,
-            "empty.quickstart.shared.title",
-            "empty.quickstart.shared.desc",
-            NewImportTab::SharedNodes,
-        ),
+    let items: [(
+        Icon,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        NewImportTab,
+    ); 3] = [
         (
             Icon::Copy,
-            "empty.quickstart.import.title",
-            "empty.quickstart.import.desc",
+            "导入已有配置",
+            "Import Existing Config",
+            "粘贴 easytier:// 分享链接、TOML 文件或启动命令",
+            "Paste easytier:// URI, .toml file, or CLI command",
             NewImportTab::ClipboardOrFile,
         ),
         (
             Icon::Key,
-            "empty.quickstart.web.title",
-            "empty.quickstart.web.desc",
+            "使用临时凭证接入",
+            "Join with Temporary Credential",
+            "通过 Noise 安全凭证快速加入受管虚拟网络",
+            "Join a managed network via Noise temporary credential",
             NewImportTab::TempCredential,
+        ),
+        (
+            Icon::Server,
+            "连接配置服务器 (Web)",
+            "Connect Config Server (Web)",
+            "接入自建 easytier-web 集中同步与下发网络配置",
+            "Sync profiles remotely from a self-hosted easytier-web server",
+            NewImportTab::ConfigServer,
         ),
     ];
 
     items
         .into_iter()
-        .map(|(glyph, title_key, desc_key, target_tab)| {
-            button()
-                .on_press(move || store.open_new_import_tab(target_tab))
-                .w_full()
-                .min_h(px(row_min_h))
-                .px_4()
-                .py_2p5()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .hover(|s| s.bg(theme::hover_wash))
-                .active(|s| s.bg(theme::press_wash))
-                .focus_visible(theme::focus_ring)
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            view()
-                                .size(px(32.0))
-                                .rounded_full()
-                                .bg(theme::primary_tint)
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .child(icon(glyph, 16.0, theme::accent_ink)),
-                        )
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap_0p5()
-                                .child(
-                                    text(move || store.t(title_key))
+        .map(
+            |(glyph, zh_title, en_title, zh_desc, en_desc, target_tab)| {
+                button()
+                    .on_press(move || store.open_new_import_tab(target_tab))
+                    .w_full()
+                    .min_h(px(row_min_h))
+                    .px_4()
+                    .py_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .hover(|s| s.bg(theme::hover_wash))
+                    .active(|s| s.bg(theme::press_wash))
+                    .focus_visible(theme::focus_ring)
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                view()
+                                    .size(px(if is_phone { 36.0 } else { 32.0 }))
+                                    .rounded_full()
+                                    .bg(theme::primary_tint)
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon(
+                                        glyph,
+                                        if is_phone { 17.0 } else { 16.0 },
+                                        theme::accent_ink,
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap_0p5()
+                                    .child(
+                                        text(move || {
+                                            if store.language() == Language::ZhCn {
+                                                zh_title
+                                            } else {
+                                                en_title
+                                            }
+                                        })
                                         .number_of_lines(1)
                                         .text_size(px(font_size::BODY))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::fg),
-                                )
-                                .child(
-                                    text(move || store.t(desc_key))
+                                    )
+                                    .child(
+                                        text(move || {
+                                            if store.language() == Language::ZhCn {
+                                                zh_desc
+                                            } else {
+                                                en_desc
+                                            }
+                                        })
                                         .number_of_lines(1)
                                         .text_size(px(font_size::CAPTION))
                                         .text_color(theme::muted_fg),
-                                ),
-                        ),
-                )
-                .child(icon(Icon::ChevronRight, 14.0, theme::text_faint))
-                .into_element()
-        })
+                                    ),
+                            ),
+                    )
+                    .child(icon(Icon::ChevronRight, 14.0, theme::text_faint))
+                    .into_element()
+            },
+        )
         .collect()
 }
 
@@ -783,14 +820,14 @@ fn render_phone_first_launch(store: AppStore) -> View {
     let stack = view()
         .w_full()
         .px_4()
-        .pt_6()
-        .pb(move || px(safe_area().bottom.0 + 84.0))
-        .gap_6()
+        .pt_5()
+        .pb(px(24.0))
+        .gap_5()
         .child(
             view()
                 .w_full()
                 .items_center()
-                .gap_3()
+                .gap_2p5()
                 .child(circular_aura_emblem(Icon::Network, 68.0))
                 .child(
                     text(move || store.t("empty.networks.title"))
@@ -801,7 +838,8 @@ fn render_phone_first_launch(store: AppStore) -> View {
                 )
                 .child(
                     text(move || store.t("empty.networks.desc"))
-                        .text_size(px(14.0))
+                        .number_of_lines(2)
+                        .text_size(px(13.5))
                         .text_color(theme::muted_fg),
                 )
                 .child(
@@ -952,21 +990,18 @@ fn render_pad_profile_pane(store: AppStore) -> View {
             let conn_st = computed(move || store.connection_state(id));
 
             let row_el: AnyElement = if single_tun {
-                let badge = p_sig.with_untracked(|p| {
-                    if p.pinned {
-                        Some(SharedString::from(
-                            if store.settings.with_untracked(|s| s.language) == Language::ZhCn {
-                                "置顶"
-                            } else {
-                                "Pinned"
-                            },
-                        ))
-                    } else if p.permission.is_read_only() {
-                        Some(SharedString::from("RO"))
-                    } else {
-                        None
-                    }
-                });
+                let badge = move || {
+                    let is_zh = store.language() == Language::ZhCn;
+                    p_sig.with(|p| {
+                        if p.pinned {
+                            Some(SharedString::from(if is_zh { "置顶" } else { "Pinned" }))
+                        } else if p.permission.is_read_only() {
+                            Some(SharedString::from("RO"))
+                        } else {
+                            None
+                        }
+                    })
+                };
                 radio_profile_row(
                     move || SharedString::from(p_sig.with(|p| p.label().to_string())),
                     move || {
@@ -1057,29 +1092,65 @@ fn render_pad_profile_pane(store: AppStore) -> View {
                             ),
                     )
                     .child(
-                        icon_button(
-                            move || {
+                        button()
+                            .disabled(move || {
+                                matches!(conn_st.get(), ConnectionState::Disconnecting)
+                            })
+                            .busy(move || conn_st.get().is_busy())
+                            .accessibility_label(move || {
                                 let st = conn_st.get();
-                                if st.is_busy() {
-                                    Icon::Refresh
-                                } else if st.is_connected() {
-                                    Icon::Square
-                                } else {
-                                    Icon::Play
-                                }
-                            },
-                            ButtonKind::Ghost,
-                            true,
-                            move || {
-                                SharedString::from(if conn_st.get().is_connected() {
+                                Some(SharedString::from(if st.is_connected() {
                                     "Disconnect"
+                                } else if matches!(
+                                    st,
+                                    ConnectionState::Authorizing | ConnectionState::Connecting
+                                ) {
+                                    "Cancel connecting"
                                 } else {
                                     "Connect"
-                                })
-                            },
-                            move || store.toggle_network(id),
-                        )
-                        .disabled(move || conn_st.get().is_busy()),
+                                }))
+                            })
+                            .hit_slop(EdgeInsets {
+                                top: px(6.0),
+                                bottom: px(6.0),
+                                left: px(6.0),
+                                right: px(6.0),
+                            })
+                            .on_press(move || store.toggle_network(id))
+                            .size(px(32.0))
+                            .rounded(px(radius::CONTROL))
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .hover(|s| s.bg(theme::hover_wash))
+                            .active(|s| s.bg(theme::press_wash))
+                            .focus_visible(theme::focus_ring)
+                            .disabled_style(|s| s.opacity(0.45))
+                            .child(
+                                when(
+                                    move || conn_st.get().is_busy(),
+                                    move || loading_spinner(14.0, theme::accent_ink),
+                                )
+                                .otherwise(move || {
+                                    icon_reactive(
+                                        move || {
+                                            if conn_st.get().is_connected() {
+                                                Icon::Square
+                                            } else {
+                                                Icon::Play
+                                            }
+                                        },
+                                        14.0,
+                                        move || {
+                                            if conn_st.get().is_connected() {
+                                                theme::status_connected()
+                                            } else {
+                                                theme::muted_fg()
+                                            }
+                                        },
+                                    )
+                                }),
+                            ),
                     )
                     .into_element()
             };
@@ -1129,24 +1200,28 @@ fn render_desktop_connection_card(
     let is_connected = computed(move || conn_state.get().is_connected());
     let is_idle = computed(move || matches!(conn_state.get(), ConnectionState::Disconnected));
     let is_busy = computed(move || conn_state.get().is_busy());
-    let can_cancel = computed(move || {
+    let switch_visual_on = computed(move || {
         matches!(
             conn_state.get(),
-            ConnectionState::Authorizing | ConnectionState::Connecting
+            ConnectionState::Authorizing
+                | ConnectionState::Connecting
+                | ConnectionState::Connected { .. }
         )
     });
+    let switch_locked =
+        computed(move || matches!(conn_state.get(), ConnectionState::Disconnecting));
 
-    // Contextual banner only re-renders when `ConnectionState`, `pending_reconnect`, or `Language`
-    // changes — 100% untouched during normal 1Hz telemetry ticks!
+    // Contextual banner only re-renders when `ConnectionState` or `Language` changes —
+    // 100% untouched during normal 1Hz telemetry ticks, and reserved strictly for actionable
+    // Error / dead-heartbeat Stale recovery (transient tips surface via Top Tips).
     let banner_memo = computed(move || {
         let st = conn_state.get();
-        let pending = store.pending_reconnect_ids.with(|s| s.contains(&id));
         let is_zh = store.language() == Language::ZhCn;
-        (st, pending, is_zh)
+        (st, is_zh)
     });
     let banner_slot = dynamic(move || {
-        let (st, pending, is_zh) = banner_memo.get();
-        untracked(move || match build_contextual_banner(store, id, &st, pending, is_zh) {
+        let (st, is_zh) = banner_memo.get();
+        untracked(move || match build_contextual_banner(store, id, &st, is_zh) {
             Some(b) => view().px_5().pt_3().child(b).into_element(),
             None => view().into_element(),
         })
@@ -1181,21 +1256,10 @@ fn render_desktop_connection_card(
         .items_center()
         .gap_2()
         .flex_shrink_0()
-        .child(when(
-            move || can_cancel.get(),
-            move || {
-                app_button(
-                    ButtonKind::Ghost,
-                    ButtonSize::Sm,
-                    move || SharedString::from(store.t("action.cancel")),
-                    move || store.cancel_connecting(id),
-                )
-            },
-        ))
         .child(master_switch(
-            move || is_connected.get(),
+            move || switch_visual_on.get(),
             move || is_busy.get(),
-            move || SharedString::from(conn_state.get().label(store.language())),
+            move || switch_locked.get(),
             move || SharedString::from(format!("Toggle {}", profile_label_for(store, id))),
             move |_| store.toggle_network(id),
         ));
@@ -1745,60 +1809,88 @@ fn render_desktop_connection_card(
 fn render_preflight_readiness_section(store: AppStore, id: Uuid, is_phone: bool) -> View {
     let results_memo = computed(move || store.preflight_results.get());
 
-    let header_row = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .flex_wrap()
-        .gap_3()
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(180.0))
-                .gap_1()
-                .child(
-                    text(move || store.t("idle.preflight.title"))
-                        .text_size(px(font_size::BODY))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::fg),
-                )
-                .child(
-                    text(move || store.t("idle.preflight.desc"))
-                        .text_size(px(font_size::CAPTION))
-                        .text_color(theme::muted_fg),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .flex_shrink_0()
-                .child(
-                    app_button_icon(
-                        ButtonKind::Default,
-                        ButtonSize::Md,
-                        Icon::Activity,
-                        move || {
-                            SharedString::from(if store.preflight_running.get() {
-                                store.t("idle.preflight.testing")
-                            } else {
-                                store.t("idle.preflight.test")
-                            })
-                        },
-                        move || store.run_preflight_test(),
+    let test_btn = app_button_loading(
+        ButtonKind::Default,
+        ButtonSize::Md,
+        Some(Icon::Activity),
+        store.preflight_running,
+        move || SharedString::from(store.t("idle.preflight.test")),
+        move || SharedString::from(store.t("idle.preflight.testing")),
+        move || store.run_preflight_test(),
+    );
+
+    let edit_btn = app_button_icon(
+        ButtonKind::Default,
+        ButtonSize::Md,
+        Icon::Edit,
+        move || SharedString::from(store.t("action.edit_config")),
+        move || store.open_editor(id, is_phone),
+    );
+
+    let header_row = if is_phone {
+        view()
+            .w_full()
+            .gap_3()
+            .child(
+                view()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        text(move || store.t("idle.preflight.title"))
+                            .text_size(px(font_size::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::fg),
                     )
-                    .disabled(move || store.preflight_running.get()),
-                )
-                .child(app_button_icon(
-                    ButtonKind::Default,
-                    ButtonSize::Md,
-                    Icon::Edit,
-                    move || SharedString::from(store.t("action.edit_config")),
-                    move || store.open_editor(id, is_phone),
-                )),
-        );
+                    .child(
+                        text(move || store.t("idle.preflight.desc"))
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(theme::muted_fg),
+                    ),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .child(test_btn.flex_1())
+                    .child(edit_btn.flex_1()),
+            )
+    } else {
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .gap_1()
+                    .child(
+                        text(move || store.t("idle.preflight.title"))
+                            .text_size(px(font_size::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::fg),
+                    )
+                    .child(
+                        text(move || store.t("idle.preflight.desc"))
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(theme::muted_fg),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(test_btn)
+                    .child(edit_btn),
+            )
+    };
 
     let results_slot = dynamic(move || {
         let results = results_memo.get();
@@ -1934,42 +2026,170 @@ fn render_active_peers_section(
         let rows = peer_identities.get();
         untracked(move || {
             if rows.is_empty() {
-                return card()
-                    .child(empty_state_v3(
-                        Icon::Peers,
-                        move || SharedString::from(store.t("empty.peers.none")),
-                        move || SharedString::from(store.t("empty.peers.none_desc")),
-                        Some(
-                            app_button_icon(
-                                ButtonKind::Primary,
-                                ButtonSize::Sm,
-                                Icon::QrCode,
-                                move || SharedString::from(store.t("action.share")),
-                                move || store.open_share_modal(id),
+                let empty = empty_state_v3(
+                    Icon::Peers,
+                    move || SharedString::from(store.t("empty.peers.none")),
+                    move || SharedString::from(store.t("empty.peers.none_desc")),
+                    Some(
+                        app_button_icon(
+                            ButtonKind::Primary,
+                            ButtonSize::Sm,
+                            Icon::QrCode,
+                            move || SharedString::from(store.t("action.share")),
+                            move || store.open_share_modal(id),
+                        )
+                        .into_element(),
+                    ),
+                    Some(
+                        app_button(
+                            ButtonKind::Default,
+                            ButtonSize::Sm,
+                            move || SharedString::from(store.t("action.edit_bootstrap_peers")),
+                            move || {
+                                store.open_editor_on_tab(
+                                    id,
+                                    EditorTab::Basic,
+                                    PhoneEditorPage::Peers,
+                                    is_phone,
+                                )
+                            },
+                        )
+                        .into_element(),
+                    ),
+                    false,
+                );
+                return if is_phone {
+                    mobile_card().child(empty).into_element()
+                } else {
+                    card().child(empty).into_element()
+                };
+            }
+
+            if is_phone {
+                let mut list_card = mobile_card();
+                for (idx, (peer_id, hostname, raw_ip, route_kind)) in rows.into_iter().enumerate() {
+                    if idx > 0 {
+                        list_card = list_card.child(view().pl_4().child(hairline()));
+                    }
+                    let raw_ip_for_text = raw_ip.clone();
+                    list_card = list_card.child(
+                        button()
+                            .on_press(move || {
+                                store.push_phone_route(PhoneRoute::PeerDetail {
+                                    instance_id: id,
+                                    peer_id,
+                                });
+                            })
+                            .w_full()
+                            .min_h(px(54.0))
+                            .px_4()
+                            .py_2()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .hover(|s| s.bg(theme::hover_wash))
+                            .active(|s| s.bg(theme::press_wash))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(status_dot(
+                                        move || {
+                                            route_badge_meta(
+                                                route_kind,
+                                                store.language() == Language::ZhCn,
+                                            )
+                                            .1
+                                        },
+                                        8.0,
+                                    ))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .gap_0p5()
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        text(hostname)
+                                                            .number_of_lines(1)
+                                                            .text_size(px(font_size::BODY))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::fg),
+                                                    )
+                                                    .child(status_pill(
+                                                        move || {
+                                                            route_badge_meta(
+                                                                route_kind,
+                                                                store.language() == Language::ZhCn,
+                                                            )
+                                                            .1
+                                                        },
+                                                        move || {
+                                                            SharedString::from(
+                                                                route_badge_meta(
+                                                                    route_kind,
+                                                                    store.language()
+                                                                        == Language::ZhCn,
+                                                                )
+                                                                .0,
+                                                            )
+                                                        },
+                                                        false,
+                                                    )),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    let masked = store.is_privacy_masked();
+                                                    raw_ip_for_text
+                                                        .as_deref()
+                                                        .map(|ip| mask_ip(ip, masked))
+                                                        .unwrap_or_else(|| "—".into())
+                                                })
+                                                .number_of_lines(1)
+                                                .font_family(mono_font)
+                                                .tabular_nums()
+                                                .text_size(px(font_size::CAPTION))
+                                                .text_color(theme::muted_fg),
+                                            ),
+                                    ),
                             )
-                            .into_element(),
-                        ),
-                        Some(
-                            app_button(
-                                ButtonKind::Default,
-                                ButtonSize::Sm,
-                                move || {
-                                    SharedString::from(store.t("action.edit_bootstrap_peers"))
-                                },
-                                move || {
-                                    store.open_editor_on_tab(
-                                        id,
-                                        EditorTab::Basic,
-                                        PhoneEditorPage::Peers,
-                                        is_phone,
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .child(
+                                        text(move || {
+                                            let lat = store
+                                                .running_info(id)
+                                                .and_then(|i| {
+                                                    i.peers
+                                                        .iter()
+                                                        .find(|p| p.peer_id == peer_id)
+                                                        .map(|p| p.path_latency_ms)
+                                                })
+                                                .unwrap_or(0.0);
+                                            format!("{lat:.1} ms")
+                                        })
+                                        .font_family(mono_font)
+                                        .tabular_nums()
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(theme::muted_fg),
                                     )
-                                },
-                            )
-                            .into_element(),
-                        ),
-                        false,
-                    ))
-                    .into_element();
+                                    .child(icon(Icon::ChevronRight, 14.0, theme::text_faint)),
+                            ),
+                    );
+                }
+                return list_card.into_element();
             }
 
             let mut list_card = card().overflow_hidden();
@@ -2096,7 +2316,20 @@ fn render_phone_home(store: AppStore) -> View {
         .gap_1p5()
         .child(section_head(
             move || SharedString::from(store.t("hero.my_networks")),
-            None,
+            Some(
+                app_button_icon(
+                    ButtonKind::Default,
+                    ButtonSize::Sm,
+                    Icon::Plus,
+                    move || SharedString::from(store.t("action.new")),
+                    move || store.open_new_import_modal(),
+                )
+                .test_id("phone-header-new-btn")
+                .accessibility_label(move || {
+                    Some(SharedString::from(store.t("action.new_import")))
+                })
+                .into_element(),
+            ),
         ))
         .child(
             mobile_card()
@@ -2108,23 +2341,22 @@ fn render_phone_home(store: AppStore) -> View {
                         let pid = p_sig.with_untracked(|p| p.instance_id);
                         let is_sel = computed(move || store.selected_id.get() == Some(pid));
                         let conn_st = computed(move || store.connection_state(pid));
-                        let badge = p_sig.with_untracked(|p| {
-                            if p.pinned {
-                                Some(SharedString::from(
-                                    if store.settings.with_untracked(|s| s.language)
-                                        == Language::ZhCn
-                                    {
+                        let badge = move || {
+                            let is_zh = store.language() == Language::ZhCn;
+                            p_sig.with(|p| {
+                                if p.pinned {
+                                    Some(SharedString::from(if is_zh {
                                         "置顶"
                                     } else {
                                         "Pinned"
-                                    },
-                                ))
-                            } else if p.permission.is_read_only() {
-                                Some(SharedString::from("RO"))
-                            } else {
-                                None
-                            }
-                        });
+                                    }))
+                                } else if p.permission.is_read_only() {
+                                    Some(SharedString::from("RO"))
+                                } else {
+                                    None
+                                }
+                            })
+                        };
 
                         view()
                             .w_full()
@@ -2151,6 +2383,25 @@ fn render_phone_home(store: AppStore) -> View {
                 )),
         );
 
+    let bottom_memo = computed(move || {
+        let sel = selected_id.get();
+        let connected = sel
+            .map(|id| store.connection_state(id).is_connected())
+            .unwrap_or(false);
+        (sel, connected, store.language())
+    });
+    let contextual_bottom_slot = dynamic(move || {
+        let (maybe_id, connected, lang) = bottom_memo.get();
+        let is_zh = lang == Language::ZhCn;
+        untracked(move || match maybe_id {
+            None => view().into_element(),
+            Some(id) if connected => {
+                render_phone_home_live_peers_section(store, id).into_element()
+            }
+            Some(id) => render_phone_home_quick_actions_section(store, id, is_zh).into_element(),
+        })
+    });
+
     view()
         .flex_1()
         .w_full()
@@ -2162,12 +2413,406 @@ fn render_phone_home(store: AppStore) -> View {
                     .w_full()
                     .px_4()
                     .pt_2()
-                    .pb(move || px(safe_area().bottom.0 + 80.0))
+                    .pb(px(24.0))
                     .gap_5()
                     .child(hero_slot)
-                    .child(my_networks_section),
+                    .child(my_networks_section)
+                    .child(contextual_bottom_slot),
             ),
         )
+}
+
+fn render_phone_home_live_peers_section(store: AppStore, id: Uuid) -> View {
+    let header = section_head(
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "在线节点"
+            } else {
+                "Online Peers"
+            })
+        },
+        Some(
+            app_button(
+                ButtonKind::Ghost,
+                ButtonSize::Xs,
+                move || {
+                    let count = remote_peer_count(store, id);
+                    SharedString::from(if store.language() == Language::ZhCn {
+                        format!("全部 ({count}) ›")
+                    } else {
+                        format!("All ({count}) ›")
+                    })
+                },
+                move || {
+                    store.peers_sub_tab.set(PeersSubTab::Peers);
+                    store.navigate_tab(NavTab::Peers);
+                },
+            )
+            .test_id("phone-home-peers-all-btn")
+            .into_element(),
+        ),
+    );
+
+    let peer_identities = computed(move || -> Vec<(u32, String, Option<String>, RouteKind)> {
+        store
+            .running_info(id)
+            .map(|i| {
+                i.peers
+                    .into_iter()
+                    .filter(|p| p.route_kind != RouteKind::Local)
+                    .take(4)
+                    .map(|p| (p.peer_id, p.hostname, p.virtual_ipv4, p.route_kind))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+
+    let body_slot = dynamic(move || {
+        let rows = peer_identities.get();
+        untracked(move || {
+            if rows.is_empty() {
+                return mobile_card()
+                    .px_4()
+                    .py_4()
+                    .gap_3()
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_start()
+                            .gap_3()
+                            .child(
+                                view()
+                                    .size(px(36.0))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(10.0))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(theme::primary_tint)
+                                    .child(icon(Icon::Peers, 18.0, theme::accent_ink)),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap_0p5()
+                                    .child(
+                                        text(move || {
+                                            if store.language() == Language::ZhCn {
+                                                "等待其他设备加入同一网络".to_string()
+                                            } else {
+                                                "Waiting for Other Devices".to_string()
+                                            }
+                                        })
+                                        .text_size(px(font_size::BODY))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::fg),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            if store.language() == Language::ZhCn {
+                                                "在其他设备导入此网络链接或填写相同网络名与密钥即可自动发现".to_string()
+                                            } else {
+                                                "Import this network link or enter the same network name & secret on another device".to_string()
+                                            }
+                                        })
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(theme::muted_fg),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .pl(px(48.0))
+                            .items_start()
+                            .child(
+                                app_button_icon(
+                                    ButtonKind::Default,
+                                    ButtonSize::Sm,
+                                    Icon::QrCode,
+                                    move || {
+                                        SharedString::from(if store.language() == Language::ZhCn {
+                                            "分享二维码 / 链接"
+                                        } else {
+                                            "Share QR / Link"
+                                        })
+                                    },
+                                    move || store.open_share_modal(id),
+                                )
+                                .test_id("phone-home-empty-peers-share-btn"),
+                            ),
+                    )
+                    .into_element();
+            }
+
+            let mut list_card = mobile_card();
+            for (idx, (peer_id, hostname, raw_ip, route_kind)) in rows.into_iter().enumerate() {
+                if idx > 0 {
+                    list_card = list_card.child(view().pl_4().child(hairline()));
+                }
+                let raw_ip_for_text = raw_ip.clone();
+                list_card = list_card.child(
+                    button()
+                        .on_press(move || {
+                            store.push_phone_route(PhoneRoute::PeerDetail {
+                                instance_id: id,
+                                peer_id,
+                            });
+                        })
+                        .w_full()
+                        .min_h(px(54.0))
+                        .px_4()
+                        .py_2()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .hover(|s| s.bg(theme::hover_wash))
+                        .active(|s| s.bg(theme::press_wash))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap_2p5()
+                                .child(status_dot(
+                                    move || {
+                                        route_badge_meta(
+                                            route_kind,
+                                            store.language() == Language::ZhCn,
+                                        )
+                                        .1
+                                    },
+                                    8.0,
+                                ))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap_0p5()
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    text(hostname)
+                                                        .number_of_lines(1)
+                                                        .text_size(px(font_size::BODY))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::fg),
+                                                )
+                                                .child(status_pill(
+                                                    move || {
+                                                        route_badge_meta(
+                                                            route_kind,
+                                                            store.language() == Language::ZhCn,
+                                                        )
+                                                        .1
+                                                    },
+                                                    move || {
+                                                        SharedString::from(
+                                                            route_badge_meta(
+                                                                route_kind,
+                                                                store.language() == Language::ZhCn,
+                                                            )
+                                                            .0,
+                                                        )
+                                                    },
+                                                    false,
+                                                )),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                let masked = store.is_privacy_masked();
+                                                raw_ip_for_text
+                                                    .as_deref()
+                                                    .map(|ip| mask_ip(ip, masked))
+                                                    .unwrap_or_else(|| "—".into())
+                                            })
+                                            .number_of_lines(1)
+                                            .font_family(mono_font)
+                                            .tabular_nums()
+                                            .text_size(px(font_size::CAPTION))
+                                            .text_color(theme::muted_fg),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(
+                                    text(move || {
+                                        let lat = store
+                                            .running_info(id)
+                                            .and_then(|i| {
+                                                i.peers
+                                                    .iter()
+                                                    .find(|p| p.peer_id == peer_id)
+                                                    .map(|p| p.path_latency_ms)
+                                            })
+                                            .unwrap_or(0.0);
+                                        format!("{lat:.1} ms")
+                                    })
+                                    .font_family(mono_font)
+                                    .tabular_nums()
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(theme::muted_fg),
+                                )
+                                .child(icon(Icon::ChevronRight, 14.0, theme::text_faint)),
+                        ),
+                );
+            }
+            list_card.into_element()
+        })
+    });
+
+    view()
+        .test_id("phone-home-live-peers")
+        .w_full()
+        .gap_1p5()
+        .child(header)
+        .child(body_slot)
+}
+
+fn render_phone_home_quick_actions_section(store: AppStore, id: Uuid, is_zh: bool) -> View {
+    let row_item = |tid: &'static str,
+                    glyph: Icon,
+                    badge_tone: Tone,
+                    title: &'static str,
+                    subtitle: &'static str,
+                    on_press: Box<dyn Fn() + 'static>|
+     -> View {
+        let badge = view()
+            .size(px(32.0))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.0))
+            .border_curve(BorderCurve::Continuous)
+            .bg(move || match badge_tone {
+                Tone::Connected => theme::primary_tint(),
+                other => theme::tone_colors(other).1,
+            })
+            .child(icon(glyph, 16.0, move || match badge_tone {
+                Tone::Connected => theme::accent_ink(),
+                other => theme::tone_colors(other).0,
+            }));
+
+        view().w_full().child(
+            button()
+                .test_id(tid)
+                .on_press(on_press)
+                .w_full()
+                .min_h(px(56.0))
+                .px_4()
+                .py_2p5()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .hover(|s| s.bg(theme::hover_wash))
+                .active(|s| s.bg(theme::press_wash))
+                .focus_visible(theme::focus_ring)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(badge)
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap_0p5()
+                                .child(
+                                    text(title)
+                                        .number_of_lines(1)
+                                        .text_size(px(font_size::BODY))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::fg),
+                                )
+                                .child(
+                                    text(subtitle)
+                                        .number_of_lines(1)
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(theme::muted_fg),
+                                ),
+                        ),
+                )
+                .child(icon(Icon::ChevronRight, 14.0, theme::text_faint)),
+        )
+    };
+
+    let card = mobile_card()
+        .child(row_item(
+            "phone-quick-share",
+            Icon::QrCode,
+            Tone::Connected,
+            if is_zh {
+                "分享组网配置"
+            } else {
+                "Share Network Config"
+            },
+            if is_zh {
+                "生成二维码或 easytier:// 链接供多设备导入"
+            } else {
+                "Generate QR code or easytier:// link for other devices"
+            },
+            Box::new(move || store.open_share_modal(id)),
+        ))
+        .child(view().w_full().pl(px(60.0)).child(hairline()))
+        .child(row_item(
+            "phone-quick-edit",
+            Icon::Sliders,
+            Tone::Info,
+            if is_zh {
+                "编辑网络配置"
+            } else {
+                "Edit Network Config"
+            },
+            if is_zh {
+                "初始节点、子网路由、端口转发与传输参数"
+            } else {
+                "Bootstrap peers, subnet routes, port forwards & flags"
+            },
+            Box::new(move || store.open_editor(id, true)),
+        ))
+        .child(view().w_full().pl(px(60.0)).child(hairline()))
+        .child(row_item(
+            "phone-quick-diag",
+            Icon::Activity,
+            Tone::Relay,
+            if is_zh {
+                "网络连通性检测"
+            } else {
+                "Connectivity Diagnostics"
+            },
+            if is_zh {
+                "STUN 公网 NAT 检测与节点延迟探测"
+            } else {
+                "STUN public NAT check & node latency probe"
+            },
+            Box::new(move || store.navigate_tab(NavTab::Diagnostics)),
+        ));
+
+    view()
+        .test_id("phone-home-quick-actions")
+        .w_full()
+        .gap_1p5()
+        .child(section_head(
+            if is_zh { "快捷操作" } else { "Quick Actions" },
+            None,
+        ))
+        .child(card)
 }
 
 fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
@@ -2175,22 +2820,25 @@ fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
     let is_connected = computed(move || conn_state.get().is_connected());
     let is_idle = computed(move || matches!(conn_state.get(), ConnectionState::Disconnected));
     let is_busy = computed(move || conn_state.get().is_busy());
-    let can_cancel = computed(move || {
+    let switch_visual_on = computed(move || {
         matches!(
             conn_state.get(),
-            ConnectionState::Authorizing | ConnectionState::Connecting
+            ConnectionState::Authorizing
+                | ConnectionState::Connecting
+                | ConnectionState::Connected { .. }
         )
     });
+    let switch_locked =
+        computed(move || matches!(conn_state.get(), ConnectionState::Disconnecting));
 
     let banner_memo = computed(move || {
         let st = conn_state.get();
-        let pending = store.pending_reconnect_ids.with(|s| s.contains(&id));
         let is_zh = store.language() == Language::ZhCn;
-        (st, pending, is_zh)
+        (st, is_zh)
     });
     let banner_slot = dynamic(move || {
-        let (st, pending, is_zh) = banner_memo.get();
-        untracked(move || match build_contextual_banner(store, id, &st, pending, is_zh) {
+        let (st, is_zh) = banner_memo.get();
+        untracked(move || match build_contextual_banner(store, id, &st, is_zh) {
             Some(b) => view().px_4().pt_3p5().child(b).into_element(),
             None => view().into_element(),
         })
@@ -2199,23 +2847,11 @@ fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
     let top_right = view()
         .flex_row()
         .items_center()
-        .gap_1p5()
         .flex_shrink_0()
-        .child(when(
-            move || can_cancel.get(),
-            move || {
-                app_button(
-                    ButtonKind::Ghost,
-                    ButtonSize::Xs,
-                    move || SharedString::from(store.t("action.cancel")),
-                    move || store.cancel_connecting(id),
-                )
-            },
-        ))
         .child(master_switch(
-            move || is_connected.get(),
+            move || switch_visual_on.get(),
             move || is_busy.get(),
-            SharedString::from(""),
+            move || switch_locked.get(),
             move || SharedString::from(format!("Toggle {}", profile_label_for(store, id))),
             move |_| store.toggle_network(id),
         ));
@@ -2252,7 +2888,11 @@ fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
                                 let st = conn_state.get();
                                 let lang = store.language();
                                 if let Some(inf) = store.running_info(id) {
-                                    format!("{} · {}", st.label(lang), format_uptime(inf.uptime_secs))
+                                    format!(
+                                        "{} · {}",
+                                        st.label(lang),
+                                        format_uptime(inf.uptime_secs)
+                                    )
                                 } else if matches!(st, ConnectionState::Disconnected) {
                                     format!("{} · {}", st.label(lang), store.t("idle.summary.title"))
                                 } else {
@@ -2281,9 +2921,9 @@ fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
             dynamic(move || {
                 let ready = ready_memo.get();
                 untracked(move || {
-                    let mut grid = view().w_full().px_4().pb_3p5().gap_2p5();
+                    let mut grid = view().w_full().px_4().pb_3p5().gap_2();
                     for pair in ready.chunks(2) {
-                        let mut row = view().w_full().flex_row().gap_3();
+                        let mut row = view().w_full().flex_row().gap_2();
                         for (lbl, val, mono) in pair {
                             let mut v_txt = text(val.clone())
                                 .number_of_lines(1)
@@ -2297,9 +2937,14 @@ fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
                                 view()
                                     .flex_1()
                                     .min_w(px(0.0))
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(radius::INSET))
+                                    .bg(theme::surface_inset)
                                     .gap_0p5()
                                     .child(
                                         text(lbl.clone())
+                                            .number_of_lines(1)
                                             .text_size(px(font_size::MICRO))
                                             .text_color(theme::muted_fg),
                                     )
@@ -2320,23 +2965,91 @@ fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
                     store.copy_text(ip, "copy-ip", store.t_untracked("toast.copied"));
                 }
             })
-            .px_3()
-            .py_1p5()
+            .px_2p5()
+            .py_1()
             .rounded_full()
             .bg(theme::surface_inset)
             .flex_row()
             .items_center()
-            .gap_2()
+            .gap_1p5()
             .active(|s| s.bg(theme::press_wash))
             .child(
                 text(move || resolve_display_ipv4(store, id))
                     .font_family(mono_font)
                     .tabular_nums()
-                    .text_size(px(15.5))
+                    .text_size(px(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::fg),
             )
-            .child(icon(Icon::Copy, 13.0, theme::muted_fg));
+            .child(icon(Icon::Copy, 12.5, theme::muted_fg));
+
+        let cap_chips_memo = computed(move || -> Vec<String> {
+            let is_zh = store.language() == Language::ZhCn;
+            let inf = store.running_info(id);
+            let prof_caps = with_profile(store, id, |p| {
+                (
+                    p.flags.enable_tun,
+                    p.flags.mtu,
+                    p.flags.enable_encryption,
+                    p.flags.encryption_algorithm.display_name().to_string(),
+                )
+            });
+
+            let mut chips = Vec::with_capacity(3);
+            if let Some((enable_tun, cfg_mtu, enable_enc, enc_name)) = prof_caps {
+                if !enable_tun {
+                    chips.push(if is_zh {
+                        "无网卡模式".to_string()
+                    } else {
+                        "No-TUN".to_string()
+                    });
+                } else {
+                    let live_mtu = inf.as_ref().map(|i| i.node_info.mtu).unwrap_or(0);
+                    let mtu = if live_mtu > 0 { live_mtu } else { cfg_mtu };
+                    if mtu > 0 {
+                        chips.push(format!("TUN · MTU {mtu}"));
+                    } else {
+                        chips.push("TUN".to_string());
+                    }
+                }
+
+                let live_enc = inf
+                    .as_ref()
+                    .map(|i| i.node_info.encryption_label.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(lbl) = live_enc {
+                    chips.push(lbl);
+                } else if enable_enc {
+                    chips.push(enc_name);
+                } else {
+                    chips.push(if is_zh {
+                        "未加密".to_string()
+                    } else {
+                        "Plain".to_string()
+                    });
+                }
+            }
+
+            if let Some(nat) = inf
+                .as_ref()
+                .map(|i| i.node_info.udp_nat)
+                .filter(|n| *n != NatType::Unknown)
+            {
+                chips.push(nat.display_name().to_string());
+            }
+            chips
+        });
+
+        let chips_slot = dynamic(move || {
+            let chips = cap_chips_memo.get();
+            untracked(move || {
+                let mut row = view().flex_row().flex_wrap().items_center().gap_1p5();
+                for c in chips {
+                    row = row.child(meta_chip(SharedString::from(c), true));
+                }
+                row.into_element()
+            })
+        });
 
         let rate_tiles = view()
             .w_full()
@@ -2361,11 +3074,30 @@ fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
                             let rx = store.running_info(id).map(|i| i.rx_bps).unwrap_or(0);
                             format!("↓ {}", format_rate_bps(rx))
                         })
+                        .number_of_lines(1)
                         .font_family(mono_font)
                         .tabular_nums()
                         .text_size(px(font_size::BODY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::traffic_rx),
+                    )
+                    .child(
+                        text(move || {
+                            let total_rx = store
+                                .running_info(id)
+                                .map(|i| i.peers.iter().map(|p| p.rx_bytes).sum::<u64>())
+                                .unwrap_or(0);
+                            if store.language() == Language::ZhCn {
+                                format!("累计 ↓ {}", format_bytes(total_rx))
+                            } else {
+                                format!("Total ↓ {}", format_bytes(total_rx))
+                            }
+                        })
+                        .number_of_lines(1)
+                        .font_family(mono_font)
+                        .tabular_nums()
+                        .text_size(px(font_size::MICRO))
+                        .text_color(theme::muted_fg),
                     ),
             )
             .child(
@@ -2387,21 +3119,67 @@ fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
                             let tx = store.running_info(id).map(|i| i.tx_bps).unwrap_or(0);
                             format!("↑ {}", format_rate_bps(tx))
                         })
+                        .number_of_lines(1)
                         .font_family(mono_font)
                         .tabular_nums()
                         .text_size(px(font_size::BODY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::traffic_tx),
+                    )
+                    .child(
+                        text(move || {
+                            let total_tx = store
+                                .running_info(id)
+                                .map(|i| i.peers.iter().map(|p| p.tx_bytes).sum::<u64>())
+                                .unwrap_or(0);
+                            if store.language() == Language::ZhCn {
+                                format!("累计 ↑ {}", format_bytes(total_tx))
+                            } else {
+                                format!("Total ↑ {}", format_bytes(total_tx))
+                            }
+                        })
+                        .number_of_lines(1)
+                        .font_family(mono_font)
+                        .tabular_nums()
+                        .text_size(px(font_size::MICRO))
+                        .text_color(theme::muted_fg),
                     ),
             );
+
+        let sparkline_tile = view()
+            .test_id("phone-hero-sparkline")
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(radius::CARD))
+            .bg(theme::surface_inset)
+            .child(throughput_chart(
+                move || {
+                    store
+                        .traffic_history
+                        .with(|m| m.get(&id).map(|b| b.samples()).unwrap_or_default())
+                },
+                72.0,
+                false,
+            ));
 
         view()
             .w_full()
             .px_4()
             .pb_3p5()
-            .gap_3()
-            .child(view().items_start().child(ip_pill))
+            .gap_2p5()
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(ip_pill)
+                    .child(chips_slot),
+            )
             .child(rate_tiles)
+            .child(sparkline_tile)
             .into_element()
     });
 
@@ -2463,17 +3241,45 @@ fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
                 )
                 .child(icon(Icon::ChevronRight, 14.0, theme::text_faint)),
         )
-        .child(icon_button(
-            Icon::MoreHorizontal,
-            ButtonKind::Ghost,
-            true,
-            SharedString::from("More actions"),
-            move || {
-                store
-                    .active_modal
-                    .set(ModalKind::PhoneNetActions { instance_id: id });
-            },
-        ));
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .child(
+                    icon_button(
+                        Icon::QrCode,
+                        ButtonKind::Ghost,
+                        true,
+                        SharedString::from("Share config"),
+                        move || store.open_share_modal(id),
+                    )
+                    .test_id("phone-hero-share-btn"),
+                )
+                .child(
+                    icon_button(
+                        Icon::Sliders,
+                        ButtonKind::Ghost,
+                        true,
+                        SharedString::from("Edit config"),
+                        move || store.open_editor(id, true),
+                    )
+                    .test_id("phone-hero-edit-btn"),
+                )
+                .child(
+                    icon_button(
+                        Icon::MoreHorizontal,
+                        ButtonKind::Ghost,
+                        true,
+                        SharedString::from("More actions"),
+                        move || {
+                            store.open_modal(ModalKind::PhoneNetActions { instance_id: id });
+                        },
+                    )
+                    .test_id("phone-hero-more-btn"),
+                ),
+        );
 
     mobile_hero_card_with_aura(move || is_connected.get())
         .child(banner_slot)
@@ -2649,7 +3455,7 @@ fn build_hero_menu_actions_by_id(
         })
         .icon(Icon::Edit),
         MenuAction::new(store.t_untracked("action.rename"), move || {
-            store.active_modal.set(ModalKind::RenameProfile { id });
+            store.open_modal(ModalKind::RenameProfile { id });
         })
         .icon(Icon::Edit)
         .disabled(is_ro),
@@ -2671,9 +3477,7 @@ fn build_hero_menu_actions_by_id(
         })
         .icon(Icon::Copy),
         MenuAction::new(store.t_untracked("action.delete"), move || {
-            store
-                .active_modal
-                .set(ModalKind::DeleteConfirm { instance_id: id });
+            store.open_modal(ModalKind::DeleteConfirm { instance_id: id });
         })
         .icon(Icon::Trash)
         .destructive(true)
@@ -2700,7 +3504,6 @@ fn build_contextual_banner(
     store: AppStore,
     id: Uuid,
     st: &ConnectionState,
-    pending_reconnect: bool,
     is_zh: bool,
 ) -> Option<View> {
     match st {
@@ -2748,44 +3551,6 @@ fn build_contextual_banner(
                     ButtonKind::Default,
                     ButtonSize::Xs,
                     SharedString::from(store.t_untracked("action.soft_reconnect")),
-                    move || store.soft_reconnect(id),
-                )
-                .into_element(),
-            ),
-        )),
-        ConnectionState::Connected {
-            health: HealthState::Degraded { reason },
-        } => Some(alert_banner(
-            Tone::Relay,
-            SharedString::from(reason.clone()),
-            Some(
-                app_button(
-                    ButtonKind::Ghost,
-                    ButtonSize::Xs,
-                    SharedString::from(store.t_untracked("action.view_all")),
-                    move || {
-                        store.peers_sub_tab.set(PeersSubTab::Peers);
-                        store.navigate_tab(NavTab::Peers);
-                    },
-                )
-                .into_element(),
-            ),
-        )),
-        ConnectionState::Connected {
-            health: HealthState::Reconnecting,
-        } => Some(alert_banner(
-            Tone::Info,
-            SharedString::from(store.t_untracked("state.reconnecting")),
-            None,
-        )),
-        _ if pending_reconnect => Some(alert_banner(
-            Tone::Info,
-            SharedString::from(store.t_untracked("notice.saved_pending_reconnect")),
-            Some(
-                app_button(
-                    ButtonKind::Default,
-                    ButtonSize::Xs,
-                    SharedString::from(store.t_untracked("action.reconnect_now")),
                     move || store.soft_reconnect(id),
                 )
                 .into_element(),

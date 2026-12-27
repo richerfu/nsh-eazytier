@@ -1,53 +1,49 @@
-//! Diagnostics & Logs screen across Desktop, Pad, and Phone (`Flow E`).
+//! Screen 3 — Network Tools (`diagnostics_page`, Tab 3 `工具` / `网络工具`)
+//! AND Shared Live Logs & Events Panel (`logs_and_events_panel`, hosted under `设置 -> 日志与诊断`).
 //!
-//! 3 sub-tabs:
-//! 1. **Events (`事件流`)**: Humanized 27-variant `EventKind` timeline with click-to-expand JSON.
-//! 2. **Live Logs (`运行日志`)**: Searchable, multi-level (`ERROR`/`WARN`/`INFO`/`DEBUG`/`TRACE`),
-//!    source-filtered (`Core`/`Tunnel`/`App`) log stream + Pause + Sanitized Diagnostic Bundle Export.
-//! 3. **Network Tools (`网络工具`)**: Real async TCP/HTTP/DNS/STUN probes (with HarmonyOS non-ICMP
-//!    sandbox banner) + read-only Effective TOML inspector.
+//! - **`diagnostics_page` (Primary Tab 3 `工具`)**:
+//!   - Pure Network Tools workspace: TCP Connectivity & RTT Probe, My Public IP (RFC 5389 STUN w/
+//!     Privacy Vault masking), HTTP 204 / DNS / UDP STUN NAT Probe, and Read-Only Redacted Effective
+//!     TOML Inspector.
+//!   - Unmistakable animated [`app_button_loading`] spinners + live progress indicators on every
+//!     async probe (`tcp_probe_loading`, `public_ip_loading`, `http_probe_loading`,
+//!     `dns_probe_loading`, `stun_probe_loading`).
+//!   - Clean `"查看运行日志 ›"` ghost shortcut routing directly to `设置 -> 日志与诊断` via
+//!     [`AppStore::open_logs_settings`].
+//! - **`logs_and_events_panel` (`设置 -> 日志与诊断` / Phone `运行日志与事件`)**:
+//!   - Searchable, multi-level (`ERROR`/`WARN`/`INFO`/`DEBUG`/`TRACE`), source-filtered
+//!     (`Core`/`Tunnel`/`App`) live log stream + Pause/Resume + Open Log Dir + Copy Path +
+//!     Sanitized Diagnostic Bundle Export + Clear, paired with the humanized 27-variant expandable
+//!     JSON Event Timeline (`each(...)` fine-grained reactive rows, zero snapshot freezes).
 
-use easytier_gui_core::{EventSeverity, LogLevel, LogSource, generate_toml};
+use easytier_gui_core::{EventSeverity, Language, LogLevel, LogSource, generate_toml};
 use nsh_base::editor as code_editor;
 use nsh_core::prelude::*;
 
-use crate::state::{AppStore, DiagnosticsSubTab, ToastKind};
+use crate::state::{AppStore, DiagnosticsSubTab, NavTab, ToastKind};
 use crate::ui::theme::{self, DeviceForm, Tone, font_size, mono_font, radius, space};
 use crate::ui::{
     ButtonKind, ButtonSize, Icon, SegmentOption, alert_banner, app_button, app_button_icon,
-    app_input, card, empty_state_v3, filter_chip, hairline, meta_chip, mobile_card, section_head,
-    segmented_control, status_dot, status_pill,
+    app_button_loading, app_input, card, empty_state_v3, filter_chip, hairline, inset_panel,
+    loading_spinner, meta_chip, mobile_card, section_head, segmented_control, status_dot,
+    status_pill,
 };
 
-/// Renders the Diagnostics & Logs screen across Desktop, Pad, and Phone.
-/// - Desktop: flush `36pt` integrated toolbar (`1px` bottom hairline) + full-bleed body.
-/// - Phone: `mobile_background` canvas + 100% borderless `20pt` `mobile_card` sections.
+/// Renders Tab 3 (`工具` / `网络工具`): pure Network Tools workspace across Desktop, Pad, and Phone.
 pub fn diagnostics_page(store: AppStore, form: DeviceForm) -> AnyElement {
     let is_phone = form == DeviceForm::Phone;
     let is_desktop = form == DeviceForm::Desktop;
 
-    let sub_tabs = segmented_control(
-        vec![
-            SegmentOption::new("events", store.t_untracked("diag.tab.events")),
-            SegmentOption::new("logs", store.t_untracked("diag.tab.logs")),
-            SegmentOption::new("tools", store.t_untracked("diag.tab.tools")),
-        ],
+    let open_logs_btn = app_button(
+        ButtonKind::Ghost,
+        ButtonSize::Sm,
+        move || SharedString::from(store.t("action.view_logs_more")),
         move || {
-            SharedString::from(match store.diag_sub_tab.get() {
-                DiagnosticsSubTab::Events => "events",
-                DiagnosticsSubTab::Logs => "logs",
-                DiagnosticsSubTab::Tools => "tools",
-            })
+            store.diag_sub_tab.set(DiagnosticsSubTab::Logs);
+            store.open_logs_settings(is_desktop, is_phone);
         },
-        is_phone,
-        move |sel| {
-            store.diag_sub_tab.set(match sel.as_ref() {
-                "logs" => DiagnosticsSubTab::Logs,
-                "tools" => DiagnosticsSubTab::Tools,
-                _ => DiagnosticsSubTab::Events,
-            });
-        },
-    );
+    )
+    .test_id("diag-view-logs-btn");
 
     if is_desktop {
         let flush_toolbar = view()
@@ -62,11 +58,19 @@ pub fn diagnostics_page(store: AppStore, form: DeviceForm) -> AnyElement {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(sub_tabs)
-            .child(when(
-                move || store.diag_sub_tab.get() == DiagnosticsSubTab::Logs,
-                move || logs_quick_actions(store),
-            ));
+            .child(
+                text(move || {
+                    if store.language() == Language::ZhCn {
+                        "连通性探测、RFC 5389 STUN 公网映射检测与生效配置检查"
+                    } else {
+                        "Connectivity probes, RFC 5389 STUN NAT check, and effective TOML inspector"
+                    }
+                })
+                .number_of_lines(1)
+                .text_size(px(font_size::CAPTION))
+                .text_color(theme::muted_fg),
+            )
+            .child(open_logs_btn);
 
         return view()
             .flex_1()
@@ -85,14 +89,7 @@ pub fn diagnostics_page(store: AppStore, form: DeviceForm) -> AnyElement {
                             .py(px(16.0))
                             .pb(px(36.0))
                             .gap(px(space::SECTION_GAP))
-                            .child(dynamic(move || {
-                                let sub = store.diag_sub_tab.get();
-                                untracked(move || match sub {
-                                    DiagnosticsSubTab::Events => events_tab(store, form),
-                                    DiagnosticsSubTab::Logs => logs_tab(store, form),
-                                    DiagnosticsSubTab::Tools => tools_tab(store, form),
-                                })
-                            })),
+                            .child(tools_tab(store, form)),
                     ),
             )
             .into_element();
@@ -112,20 +109,121 @@ pub fn diagnostics_page(store: AppStore, form: DeviceForm) -> AnyElement {
             view()
                 .w_full()
                 .px(px(pad_x))
-                .py(px(14.0))
-                .pb(px(36.0))
+                .pt(px(if is_phone { 8.0 } else { 14.0 }))
+                .pb(px(if is_phone { 24.0 } else { 36.0 }))
                 .gap(px(space::SECTION_GAP))
-                .child(sub_tabs)
-                .child(dynamic(move || {
-                    let sub = store.diag_sub_tab.get();
-                    untracked(move || match sub {
-                        DiagnosticsSubTab::Events => events_tab(store, form),
-                        DiagnosticsSubTab::Logs => logs_tab(store, form),
-                        DiagnosticsSubTab::Tools => tools_tab(store, form),
-                    })
-                })),
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            text(move || {
+                                if store.language() == Language::ZhCn {
+                                    "网络连通性与 NAT 检测"
+                                } else {
+                                    "Connectivity & NAT Diagnostics"
+                                }
+                            })
+                            .number_of_lines(1)
+                            .text_size(px(font_size::CAPTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::muted_fg),
+                        )
+                        .child(open_logs_btn),
+                )
+                .child(tools_tab(store, form)),
         )
         .into_element()
+}
+
+/// Shared Live Logs & Event Stream panel hosted inside `设置 -> 日志与诊断` (Desktop Preferences,
+/// Pad Settings, and Phone `运行日志与事件` Level-2 sub-page).
+///
+/// - On **Phone**: stacks `运行日志` and `事件流` cleanly with section headers (zero `segmented_control`
+///   tabs anywhere in Phone Settings L1 or L2!).
+/// - On **Desktop / Pad**: compact 2-pill sub-view switcher (`运行日志` / `事件流`) + quick actions.
+pub fn logs_and_events_panel(store: AppStore, form: DeviceForm) -> View {
+    let is_phone = form == DeviceForm::Phone;
+
+    if is_phone {
+        return view()
+            .test_id("settings-logs-events-panel")
+            .w_full()
+            .gap(px(18.0))
+            .child(
+                view()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(section_head(
+                        move || SharedString::from(store.t("diag.tab.logs")),
+                        None,
+                    ))
+                    .child(logs_tab(store, form)),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(section_head(
+                        move || SharedString::from(store.t("diag.tab.events")),
+                        None,
+                    ))
+                    .child(events_tab(store, form)),
+            );
+    }
+
+    let switcher = segmented_control(
+        vec![
+            SegmentOption::new("logs", move || SharedString::from(store.t("diag.tab.logs"))),
+            SegmentOption::new("events", move || {
+                SharedString::from(store.t("diag.tab.events"))
+            }),
+        ],
+        move || {
+            SharedString::from(match store.diag_sub_tab.get() {
+                DiagnosticsSubTab::Events => "events",
+                _ => "logs",
+            })
+        },
+        false,
+        move |sel| {
+            store.diag_sub_tab.set(if sel.as_ref() == "events" {
+                DiagnosticsSubTab::Events
+            } else {
+                DiagnosticsSubTab::Logs
+            });
+        },
+    )
+    .test_id("settings-logs-switcher");
+
+    view()
+        .test_id("settings-logs-events-panel")
+        .w_full()
+        .gap(px(14.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(switcher)
+                .child(when(
+                    move || store.diag_sub_tab.get() != DiagnosticsSubTab::Events,
+                    move || logs_quick_actions(store),
+                )),
+        )
+        .child(
+            when(
+                move || store.diag_sub_tab.get() == DiagnosticsSubTab::Events,
+                move || events_tab(store, form),
+            )
+            .otherwise(move || logs_tab(store, form)),
+        )
 }
 
 fn diag_surface(form: DeviceForm) -> View {
@@ -147,10 +245,13 @@ fn logs_quick_actions(store: AppStore) -> View {
             ButtonSize::Sm,
             Icon::Pause,
             move || {
+                let is_zh = store.language() == Language::ZhCn;
                 SharedString::from(if store.log_paused.get() {
-                    "恢复跟随"
-                } else {
+                    if is_zh { "恢复跟随" } else { "Resume" }
+                } else if is_zh {
                     "暂停"
+                } else {
+                    "Pause"
                 })
             },
             move || store.log_paused.update(|p| *p = !*p),
@@ -221,82 +322,131 @@ fn export_diag_bundle(store: AppStore) {
     }
 }
 
+fn probe_loading_row(label: impl IntoReactive<SharedString>) -> View {
+    let lbl_rx = label.into_reactive();
+    view()
+        .test_id("probe-loading-banner")
+        .w_full()
+        .px_3()
+        .py_2()
+        .rounded(px(radius::INSET))
+        .bg(theme::status_info_tint)
+        .border_1()
+        .border_color(theme::status_info)
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(loading_spinner(13.5, theme::status_info))
+        .child(
+            text(move || lbl_rx.get())
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(font_size::CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::fg),
+        )
+}
+
 // ============================================================================
-// Sub-Tab 1: Humanized Event Stream (Expandable Raw JSON + v3 Empty State)
+// Humanized Event Stream (Keyed `each(...)` + Expandable Raw JSON)
 // ============================================================================
 
 fn events_tab(store: AppStore, form: DeviceForm) -> AnyElement {
-    let events_memo = computed(move || {
-        let lang = store.language();
-        let selected_id = store.selected_id.get();
-        let events = selected_id
+    let reversed_events = computed(move || {
+        store
+            .selected_id
+            .get()
             .and_then(|id| store.running_info(id))
-            .map(|i| i.events)
-            .unwrap_or_default();
-        let can_connect = selected_id
-            .map(|id| !store.connection_state(id).is_active_or_transitioning())
-            .unwrap_or(false);
-        (lang, selected_id, can_connect, events)
+            .map(|mut i| {
+                i.events.reverse();
+                i.events
+            })
+            .unwrap_or_default()
     });
+    let is_empty = computed(move || reversed_events.with(|v| v.is_empty()));
+    let is_phone = form == DeviceForm::Phone;
 
-    dynamic(move || {
-        let (lang, selected_id, can_connect, events) = events_memo.get();
-        untracked(move || {
-            if events.is_empty() {
-                let primary_cta: Option<AnyElement> = if let Some(id) = selected_id
-                    && can_connect
-                {
-                    Some(
-                        app_button(
-                            ButtonKind::Primary,
-                            ButtonSize::Md,
-                            "连接当前网络",
-                            move || store.connect_network(id),
-                        )
-                        .into_element(),
-                    )
+    when(is_empty, move || {
+        let can_connect = computed(move || {
+            store
+                .selected_id
+                .get()
+                .map(|id| !store.connection_state(id).is_active_or_transitioning())
+                .unwrap_or(false)
+        });
+        let primary_cta: Option<AnyElement> = Some(
+            when(can_connect, move || {
+                app_button(
+                    ButtonKind::Primary,
+                    ButtonSize::Md,
+                    move || {
+                        SharedString::from(if store.language() == Language::ZhCn {
+                            "连接当前网络"
+                        } else {
+                            "Connect Selected Network"
+                        })
+                    },
+                    move || {
+                        if let Some(id) = store.selected_id.get_untracked() {
+                            store.connect_network(id);
+                        }
+                    },
+                )
+            })
+            .into_element(),
+        );
+        let secondary_cta: Option<AnyElement> = Some(
+            app_button(
+                ButtonKind::Default,
+                ButtonSize::Md,
+                move || SharedString::from(store.t("action.run_connectivity_test")),
+                move || {
+                    if store.desktop_settings_open.get_untracked() {
+                        store.close_desktop_settings();
+                    }
+                    store.navigate_tab(NavTab::Diagnostics);
+                },
+            )
+            .into_element(),
+        );
+
+        diag_surface(form).p(px(24.0)).child(empty_state_v3(
+            Icon::Activity,
+            move || SharedString::from(store.t("empty.events.none")),
+            move || {
+                SharedString::from(if store.language() == Language::ZhCn {
+                    "连接网络后将按时间线记录隧道建立、节点上下线、DHCP 与路由变更。"
                 } else {
-                    None
-                };
-                let secondary_cta: Option<AnyElement> = Some(
-                    app_button(
-                        ButtonKind::Default,
-                        ButtonSize::Md,
-                        move || SharedString::from(store.t("action.run_connectivity_test")),
-                        move || store.diag_sub_tab.set(DiagnosticsSubTab::Tools),
-                    )
-                    .into_element(),
-                );
+                    "Connect a network to record tunnel handshakes, peer joins, DHCP, and route updates."
+                })
+            },
+            primary_cta,
+            secondary_cta,
+            false,
+        ))
+    })
+    .otherwise(move || {
+        diag_surface(form)
+            .p(px(12.0))
+            .gap(px(6.0))
+            .child(each(
+                move || reversed_events.get(),
+                |ev| ev.id,
+                move |ev_sig, _| {
+                    let ev_id = ev_sig.with_untracked(|ev| ev.id);
+                    let tone = move || {
+                        ev_sig.with(|ev| match ev.kind.severity() {
+                            EventSeverity::Success => Tone::Connected,
+                            EventSeverity::Info => Tone::Info,
+                            EventSeverity::Warn => Tone::Warn,
+                            EventSeverity::Error => Tone::Error,
+                        })
+                    };
 
-                return diag_surface(form)
-                    .p(px(24.0))
-                    .child(empty_state_v3(
-                        Icon::Activity,
-                        move || SharedString::from(store.t("empty.events.none")),
-                        "连接网络后将按时间线记录隧道建立、节点上下线、DHCP 与路由变更。",
-                        primary_cta,
-                        secondary_cta,
-                        false,
-                    ))
-                    .into_element();
-            }
-
-            let mut list_col = diag_surface(form).p(px(12.0)).gap(px(6.0));
-            for ev in events.into_iter().rev() {
-                let ev_id = ev.id;
-                let tone = match ev.kind.severity() {
-                    EventSeverity::Success => Tone::Connected,
-                    EventSeverity::Info => Tone::Info,
-                    EventSeverity::Warn => Tone::Warn,
-                    EventSeverity::Error => Tone::Error,
-                };
-                let ts = ev.timestamp.format("%H:%M:%S").to_string();
-                let summary = ev.kind.humanize(lang);
-                let raw_json = ev.raw_json.clone();
-
-                list_col = list_col.child(
                     view()
+                        .test_id("diag-event-row")
                         .w_full()
+                        .overflow_hidden()
                         .rounded(px(radius::INSET))
                         .bg(theme::surface_inset)
                         .px(px(12.0))
@@ -319,21 +469,39 @@ fn events_tab(store: AppStore, form: DeviceForm) -> AnyElement {
                                 .child(
                                     view()
                                         .flex_1()
+                                        .min_w(px(0.0))
                                         .flex_row()
                                         .items_center()
                                         .gap(px(8.0))
                                         .child(status_dot(tone, 8.0))
                                         .child(
-                                            text(SharedString::from(summary))
-                                                .text_size(px(font_size::BODY))
-                                                .text_color(theme::fg),
+                                            text(move || {
+                                                let lang = store.language();
+                                                ev_sig.with(|ev| ev.kind.humanize(lang))
+                                            })
+                                            .test_id("diag-event-summary")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .number_of_lines(1)
+                                            .text_size(px(if is_phone {
+                                                font_size::CONTROL
+                                            } else {
+                                                font_size::BODY
+                                            }))
+                                            .text_color(theme::fg),
                                         ),
                                 )
                                 .child(
-                                    text(SharedString::from(ts))
-                                        .font_family(mono_font())
-                                        .text_size(px(font_size::CAPTION))
-                                        .text_color(theme::text_faint),
+                                    text(move || {
+                                        ev_sig
+                                            .with(|ev| ev.timestamp.format("%H:%M:%S").to_string())
+                                    })
+                                    .test_id("diag-event-ts")
+                                    .flex_shrink_0()
+                                    .font_family(mono_font())
+                                    .tabular_nums()
+                                    .text_size(px(font_size::MICRO))
+                                    .text_color(theme::text_faint),
                                 ),
                         )
                         .child(when(
@@ -341,194 +509,286 @@ fn events_tab(store: AppStore, form: DeviceForm) -> AnyElement {
                             move || {
                                 view()
                                     .w_full()
+                                    .overflow_hidden()
                                     .p(px(8.0))
                                     .rounded(px(radius::CONTROL))
                                     .bg(theme::card)
                                     .border_1()
                                     .border_color(theme::surface_line)
                                     .child(
-                                        text(SharedString::from(raw_json.clone()))
+                                        text(move || ev_sig.with(|ev| ev.raw_json.clone()))
+                                            .w_full()
+                                            .min_w(px(0.0))
                                             .font_family(mono_font())
                                             .text_size(px(11.5))
                                             .text_color(theme::muted_fg),
                                     )
                             },
-                        )),
-                );
-            }
-            list_col.into_element()
-        })
+                        ))
+                },
+            ))
     })
     .into_element()
 }
 
 // ============================================================================
-// Sub-Tab 2: Unified Searchable & Filterable Log Console + Sanitized Export
+// Unified Searchable & Filterable Log Console + Sanitized Export
 // ============================================================================
 
 fn logs_tab(store: AppStore, form: DeviceForm) -> AnyElement {
     let is_desktop = form == DeviceForm::Desktop;
+    let is_phone = form == DeviceForm::Phone;
 
-    let mut search_row = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.0))
-        .child(
-            app_input(
-                move || SharedString::from(store.log_search.get()),
-                "搜索日志关键字…",
-                false,
-                false,
-                move |v| store.log_search.set(v),
+    let search_input = app_input(
+        move || SharedString::from(store.log_search.get()),
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "搜索日志关键字（如 peer、tun、route）…"
+            } else {
+                "Filter logs by keyword (peer, tun, route)…"
+            })
+        },
+        false,
+        false,
+        move |v| store.log_search.set(v),
+    )
+    .test_id("logs-search-input");
+
+    let search_section: AnyElement = if is_phone {
+        view()
+            .w_full()
+            .gap(px(8.0))
+            .child(search_input)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        app_button_icon(
+                            ButtonKind::Default,
+                            ButtonSize::Sm,
+                            Icon::Pause,
+                            move || {
+                                let is_zh = store.language() == Language::ZhCn;
+                                SharedString::from(if store.log_paused.get() {
+                                    if is_zh { "继续" } else { "Resume" }
+                                } else if is_zh {
+                                    "暂停"
+                                } else {
+                                    "Pause"
+                                })
+                            },
+                            move || store.log_paused.update(|p| *p = !*p),
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        app_button_icon(
+                            ButtonKind::Default,
+                            ButtonSize::Sm,
+                            Icon::Download,
+                            move || SharedString::from(store.t("action.export_diag")),
+                            move || export_diag_bundle(store),
+                        )
+                        .flex_1(),
+                    )
+                    .child(app_button_icon(
+                        ButtonKind::Ghost,
+                        ButtonSize::Sm,
+                        Icon::Trash,
+                        move || SharedString::from(store.t("action.clear_logs")),
+                        move || store.clear_logs(),
+                    )),
             )
-            .flex_1(),
-        );
-    if !is_desktop {
-        search_row = search_row.child(logs_quick_actions(store));
-    }
+            .into_element()
+    } else {
+        search_input.into_element()
+    };
 
-    let filter_bar = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0))
-        .child(level_chip(store, LogLevel::Error, Tone::Error))
-        .child(level_chip(store, LogLevel::Warn, Tone::Warn))
-        .child(level_chip(store, LogLevel::Info, Tone::Info))
-        .child(level_chip(store, LogLevel::Debug, Tone::Neutral))
-        .child(level_chip(store, LogLevel::Trace, Tone::Neutral))
-        .child(source_chip(store, None, "全部来源"))
-        .child(source_chip(store, Some(LogSource::Core), "Core"))
-        .child(source_chip(store, Some(LogSource::Tunnel), "Tunnel"))
-        .child(source_chip(store, Some(LogSource::App), "App"));
+    let chips_row = if is_phone {
+        view().flex_row().items_center().gap(px(6.0))
+    } else {
+        view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+    }
+    .child(level_chip(store, LogLevel::Error, Tone::Error))
+    .child(level_chip(store, LogLevel::Warn, Tone::Warn))
+    .child(level_chip(store, LogLevel::Info, Tone::Info))
+    .child(level_chip(store, LogLevel::Debug, Tone::Neutral))
+    .child(level_chip(store, LogLevel::Trace, Tone::Neutral))
+    .child(source_chip(store, None, "全部来源", "All"))
+    .child(source_chip(store, Some(LogSource::Core), "Core", "Core"))
+    .child(source_chip(
+        store,
+        Some(LogSource::Tunnel),
+        "Tunnel",
+        "Tunnel",
+    ))
+    .child(source_chip(store, Some(LogSource::App), "App", "App"));
+
+    let filter_bar: AnyElement = if is_phone {
+        scroll()
+            .horizontal()
+            .scrollbar(false)
+            .w_full()
+            .child(chips_row)
+            .into_element()
+    } else {
+        chips_row.into_element()
+    };
 
     let toolbar = if is_desktop {
         view()
             .w_full()
             .gap(px(8.0))
-            .child(search_row)
+            .child(search_section)
             .child(filter_bar)
     } else {
         diag_surface(form)
             .p(px(12.0))
             .gap(px(10.0))
-            .child(search_row)
+            .child(search_section)
             .child(filter_bar)
     };
 
-    let filtered_logs_memo = computed(move || {
-        let entries = store.log_entries.get();
-        let total_entries = entries.len();
+    let total_empty = computed(move || store.log_entries.with(|v| v.is_empty()));
+    let filtered_logs = computed(move || {
         let kw = store.log_search.get().trim().to_ascii_lowercase();
         let levels = store.log_levels.get();
         let src = store.log_source.get();
         let inst_filter = store.log_instance_filter.get();
 
-        let filtered: Vec<_> = entries
-            .into_iter()
-            .filter(|e| levels.is_empty() || levels.contains(&e.level))
-            .filter(|e| src.is_none() || src == Some(e.source))
-            .filter(|e| {
-                inst_filter.is_none() || e.instance_id == inst_filter || e.instance_id.is_none()
-            })
-            .filter(|e| kw.is_empty() || e.message.to_ascii_lowercase().contains(&kw))
-            .rev()
-            .take(200)
-            .collect();
-        (total_entries, filtered)
+        store.log_entries.with(|entries| {
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| levels.is_empty() || levels.contains(&e.level))
+                .filter(|(_, e)| src.is_none() || src == Some(e.source))
+                .filter(|(_, e)| {
+                    inst_filter.is_none() || e.instance_id == inst_filter || e.instance_id.is_none()
+                })
+                .filter(|(_, e)| kw.is_empty() || e.message.to_ascii_lowercase().contains(&kw))
+                .rev()
+                .take(200)
+                .map(|(seq, e)| (seq, e.clone()))
+                .collect::<Vec<_>>()
+        })
     });
+    let filtered_empty = computed(move || filtered_logs.with(|v| v.is_empty()));
 
-    let log_list = dynamic(move || {
-        let (total_entries, filtered) = filtered_logs_memo.get();
-        untracked(move || {
-            if total_entries == 0 {
-                return diag_surface(form)
-                    .p(px(24.0))
-                    .child(empty_state_v3(
-                        Icon::Terminal,
-                        move || SharedString::from(store.t("empty.logs.empty")),
-                        "连接网络或运行连通性探测后将实时显示核心与隧道日志。",
-                        None,
-                        Some(
-                            app_button(
-                                ButtonKind::Default,
-                                ButtonSize::Md,
-                                move || SharedString::from(store.t("action.run_connectivity_test")),
-                                move || store.diag_sub_tab.set(DiagnosticsSubTab::Tools),
-                            )
-                            .into_element(),
-                        ),
-                        false,
-                    ))
-                    .into_element();
-            }
-
-            if filtered.is_empty() {
-                return diag_surface(form)
-                    .p(px(24.0))
-                    .child(empty_state_v3(
-                        Icon::Search,
-                        move || SharedString::from(store.t("empty.logs.none")),
-                        "当前搜索词或日志级别筛选未命中任何记录。",
-                        Some(
-                            app_button(
-                                ButtonKind::Default,
-                                ButtonSize::Md,
-                                move || SharedString::from(store.t("action.clear_filters")),
-                                move || {
-                                    batch(|| {
-                                        store.log_search.set(String::new());
-                                        store.log_levels.set(LogLevel::ALL_ACTIVE.to_vec());
-                                        store.log_source.set(None);
-                                        store.log_instance_filter.set(None);
-                                    });
-                                },
-                            )
-                            .into_element(),
-                        ),
-                        None,
-                        false,
-                    ))
-                    .into_element();
-            }
-
-            let mut col = diag_surface(form).p(px(10.0)).gap(px(4.0));
-            for entry in filtered {
-                let tone = match entry.level {
-                    LogLevel::Error => Tone::Error,
-                    LogLevel::Warn => Tone::Warn,
-                    LogLevel::Info => Tone::Info,
-                    _ => Tone::Neutral,
-                };
-                let line = format!(
-                    "{} [{}] {}",
-                    entry.timestamp.format("%H:%M:%S"),
-                    entry.source.as_str(),
-                    entry.message
-                );
-                col = col.child(
+    let log_list = when(total_empty, move || {
+        diag_surface(form).p(px(24.0)).child(empty_state_v3(
+            Icon::Terminal,
+            move || SharedString::from(store.t("empty.logs.empty")),
+            move || {
+                SharedString::from(if store.language() == Language::ZhCn {
+                    "连接网络或运行连通性探测后将实时显示核心与隧道日志。"
+                } else {
+                    "Connect a network or run a connectivity probe to stream live logs."
+                })
+            },
+            None,
+            Some(
+                app_button(
+                    ButtonKind::Default,
+                    ButtonSize::Md,
+                    move || SharedString::from(store.t("action.run_connectivity_test")),
+                    move || {
+                        if store.desktop_settings_open.get_untracked() {
+                            store.close_desktop_settings();
+                        }
+                        store.navigate_tab(NavTab::Diagnostics);
+                    },
+                )
+                .into_element(),
+            ),
+            false,
+        ))
+    })
+    .otherwise(move || {
+        when(filtered_empty, move || {
+            diag_surface(form).p(px(24.0)).child(empty_state_v3(
+                Icon::Search,
+                move || SharedString::from(store.t("empty.logs.none")),
+                move || {
+                    SharedString::from(if store.language() == Language::ZhCn {
+                        "当前搜索词或日志级别筛选未命中任何记录。"
+                    } else {
+                        "No log entries match your current search or level filters."
+                    })
+                },
+                Some(
+                    app_button(
+                        ButtonKind::Default,
+                        ButtonSize::Md,
+                        move || SharedString::from(store.t("action.clear_filters")),
+                        move || {
+                            batch(|| {
+                                store.log_search.set(String::new());
+                                store.log_levels.set(LogLevel::ALL_ACTIVE.to_vec());
+                                store.log_source.set(None);
+                                store.log_instance_filter.set(None);
+                            });
+                        },
+                    )
+                    .into_element(),
+                ),
+                None,
+                false,
+            ))
+        })
+        .otherwise(move || {
+            diag_surface(form).p(px(10.0)).gap(px(4.0)).child(each(
+                move || filtered_logs.get(),
+                |(seq, e)| (*seq, e.timestamp.timestamp_millis()),
+                move |row_sig, _| {
+                    let tone = move || {
+                        row_sig.with(|(_, entry)| match entry.level {
+                            LogLevel::Error => Tone::Error,
+                            LogLevel::Warn => Tone::Warn,
+                            LogLevel::Info => Tone::Info,
+                            _ => Tone::Neutral,
+                        })
+                    };
                     view()
                         .w_full()
+                        .overflow_hidden()
                         .flex_row()
-                        .items_center()
+                        .items_start()
                         .gap(px(8.0))
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(radius::CONTROL))
-                        .child(status_pill(tone, entry.level.as_str(), false))
+                        .child(status_pill(
+                            tone,
+                            move || SharedString::from(row_sig.with(|(_, e)| e.level.as_str())),
+                            false,
+                        ))
                         .child(
-                            text(SharedString::from(line))
-                                .flex_1()
-                                .font_family(mono_font())
-                                .text_size(px(12.0))
-                                .text_color(theme::fg),
-                        ),
-                );
-            }
-            col.into_element()
+                            text(move || {
+                                row_sig.with(|(_, entry)| {
+                                    format!(
+                                        "{} [{}] {}",
+                                        entry.timestamp.format("%H:%M:%S"),
+                                        entry.source.as_str(),
+                                        entry.message
+                                    )
+                                })
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .font_family(mono_font())
+                            .text_size(px(12.0))
+                            .text_color(theme::fg),
+                        )
+                },
+            ))
         })
     });
 
@@ -557,9 +817,20 @@ fn level_chip(store: AppStore, level: LogLevel, tone: Tone) -> impl IntoElement 
     )
 }
 
-fn source_chip(store: AppStore, source: Option<LogSource>, label: &'static str) -> impl IntoElement {
+fn source_chip(
+    store: AppStore,
+    source: Option<LogSource>,
+    zh_lbl: &'static str,
+    en_lbl: &'static str,
+) -> impl IntoElement {
     filter_chip(
-        label,
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                zh_lbl
+            } else {
+                en_lbl
+            })
+        },
         move || store.log_source.get() == source,
         None,
         move || store.log_source.set(source),
@@ -567,15 +838,16 @@ fn source_chip(store: AppStore, source: Option<LogSource>, label: &'static str) 
 }
 
 // ============================================================================
-// Sub-Tab 3: Real Async Network Probes (TCP / HTTP / DNS / RFC 5389 STUN)
+// Pure Network Tools Workspace (TCP / My Public IP / HTTP 204 / DNS / STUN / Effective TOML)
 // ============================================================================
 
 fn tools_tab(store: AppStore, form: DeviceForm) -> AnyElement {
+    let is_phone = form == DeviceForm::Phone;
     let caps = store.platform_caps();
-    let tcp_host = signal("public.easytier.cn".to_string());
+    let tcp_host = signal("127.0.0.1".to_string());
     let tcp_port = signal("11010".to_string());
     let http_url = signal("https://connect.rom.miui.com/generate_204".to_string());
-    let dns_query = signal("public.easytier.cn".to_string());
+    let dns_query = signal("easytier.cn".to_string());
     let stun_server = signal("stun.miwifi.com:3478".to_string());
 
     let effective_toml = move || {
@@ -585,88 +857,343 @@ fn tools_tab(store: AppStore, form: DeviceForm) -> AnyElement {
             .and_then(|id| store.running_info(id))
             .map(|i| i.effective_toml)
             .or_else(|| store.selected_profile().map(|p| generate_toml(&p, true)))
-            .unwrap_or_else(|| "# 未选中网络配置\n".to_string())
+            .unwrap_or_else(|| {
+                if store.language() == Language::ZhCn {
+                    "# 未选中网络配置\n".to_string()
+                } else {
+                    "# No network profile selected\n".to_string()
+                }
+            })
     };
+
+    let run_tcp_btn = app_button_loading(
+        ButtonKind::Primary,
+        ButtonSize::Md,
+        Some(Icon::Activity),
+        store.tcp_probe_loading,
+        move || SharedString::from(store.t("action.run_probe")),
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "检测中…"
+            } else {
+                "Probing…"
+            })
+        },
+        move || {
+            let port = tcp_port
+                .get_untracked()
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(11010);
+            store.run_tcp_probe(tcp_host.get_untracked(), port);
+        },
+    )
+    .test_id("diag-tcp-probe-btn");
+
+    let run_pub_ip_btn = app_button_loading(
+        ButtonKind::Primary,
+        ButtonSize::Md,
+        Some(Icon::Globe),
+        store.public_ip_loading,
+        move || SharedString::from(store.t("action.my_public_ip")),
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "查询中…"
+            } else {
+                "Checking…"
+            })
+        },
+        move || store.query_my_public_ip(),
+    )
+    .test_id("diag-my-public-ip-btn");
+
+    let run_http_204_btn = app_button_loading(
+        ButtonKind::Default,
+        ButtonSize::Md,
+        None,
+        store.http_probe_loading,
+        move || SharedString::from(store.t("action.http_204_test")),
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "探测中…"
+            } else {
+                "Probing…"
+            })
+        },
+        move || {
+            let target = "https://connect.rom.miui.com/generate_204".to_string();
+            http_url.set(target.clone());
+            store.run_http_probe(target);
+        },
+    )
+    .test_id("diag-http-204-btn");
+
+    let run_http_custom_btn = app_button_loading(
+        ButtonKind::Outline,
+        ButtonSize::Md,
+        None,
+        store.http_probe_loading,
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "HTTP 探测"
+            } else {
+                "HTTP Probe"
+            })
+        },
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "探测中…"
+            } else {
+                "Probing…"
+            })
+        },
+        move || store.run_http_probe(http_url.get_untracked()),
+    );
+
+    let run_dns_btn = app_button_loading(
+        ButtonKind::Default,
+        ButtonSize::Md,
+        None,
+        store.dns_probe_loading,
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "DNS 解析"
+            } else {
+                "Resolve DNS"
+            })
+        },
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "解析中…"
+            } else {
+                "Resolving…"
+            })
+        },
+        move || store.run_dns_probe(dns_query.get_untracked()),
+    )
+    .test_id("diag-dns-probe-btn");
+
+    let run_stun_btn = app_button_loading(
+        ButtonKind::Default,
+        ButtonSize::Md,
+        None,
+        store.stun_probe_loading,
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "STUN / NAT 探测"
+            } else {
+                "STUN / NAT Probe"
+            })
+        },
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "探测中…"
+            } else {
+                "Probing…"
+            })
+        },
+        move || store.run_stun_probe(stun_server.get_untracked()),
+    )
+    .test_id("diag-stun-probe-btn");
 
     view()
         .w_full()
         .gap(px(18.0))
         .child(when(
             move || !caps.supports_raw_icmp_ping,
-            move || alert_banner(Tone::Info, move || SharedString::from(store.t("notice.ohos_platform_limit")), None),
+            move || {
+                alert_banner(
+                    Tone::Info,
+                    move || SharedString::from(store.t("notice.ohos_platform_limit")),
+                    None,
+                )
+            },
         ))
         .child(
             view()
                 .w_full()
                 .gap(px(8.0))
-                .child(section_head("TCP 连通性与延迟探测", None))
+                .child(section_head(
+                    move || {
+                        SharedString::from(if store.language() == Language::ZhCn {
+                            "TCP 连通性与延迟探测"
+                        } else {
+                            "TCP Connectivity & Latency Probe"
+                        })
+                    },
+                    None,
+                ))
                 .child(
                     diag_surface(form)
                         .p(px(16.0))
                         .gap(px(12.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            app_input(
-                                move || SharedString::from(tcp_host.get()),
-                                "主机名或 IP",
-                                false,
-                                true,
-                                move |v| tcp_host.set(v),
-                            )
-                            .flex_1(),
-                        )
-                        .child(
-                            app_input(
-                                move || SharedString::from(tcp_port.get()),
-                                "端口",
-                                false,
-                                true,
-                                move |v| tcp_port.set(v),
-                            )
-                            .w(px(96.0)),
-                        )
-                        .child(app_button(
-                            ButtonKind::Primary,
-                            ButtonSize::Md,
-                            move || SharedString::from(store.t("action.run_probe")),
-                            move || {
-                                let port = tcp_port.get_untracked().trim().parse::<u16>().unwrap_or(11010);
-                                store.run_tcp_probe(tcp_host.get_untracked(), port);
-                            },
-                        )),
-                )
-                .child(dynamic(move || {
-                    let res_opt = store.probe_tcp_result.get();
-                    untracked(move || {
-                        let Some(res) = res_opt else {
-                            return view().into_element();
-                        };
-                        let msg = if res.reachable {
-                            format!(
-                                "可达 {} · RTT {:.1} ms ({})",
-                                res.target,
-                                res.rtt_ms.unwrap_or(0.0),
-                                res.resolved_addr.unwrap_or_default()
-                            )
+                        .child(if is_phone {
+                            view()
+                                .w_full()
+                                .gap(px(8.0))
+                                .child(app_input(
+                                    move || SharedString::from(tcp_host.get()),
+                                    move || {
+                                        SharedString::from(if store.language() == Language::ZhCn {
+                                            "输入目标主机或虚拟 IP，如 10.126.126.2"
+                                        } else {
+                                            "Target host or virtual IP (e.g. 10.126.126.2)"
+                                        })
+                                    },
+                                    false,
+                                    true,
+                                    move |v| tcp_host.set(v),
+                                ))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            app_input(
+                                                move || SharedString::from(tcp_port.get()),
+                                                move || {
+                                                    SharedString::from(
+                                                        if store.language() == Language::ZhCn {
+                                                            "端口，如 11010"
+                                                        } else {
+                                                            "Port (11010)"
+                                                        },
+                                                    )
+                                                },
+                                                false,
+                                                true,
+                                                move |v| tcp_port.set(v),
+                                            )
+                                            .w(px(112.0)),
+                                        )
+                                        .child(run_tcp_btn.flex_1()),
+                                )
                         } else {
-                            format!(
-                                "不可达 {} · {}",
-                                res.target,
-                                res.error.unwrap_or_else(|| "connect failed".into())
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    app_input(
+                                        move || SharedString::from(tcp_host.get()),
+                                        move || {
+                                            SharedString::from(
+                                                if store.language() == Language::ZhCn {
+                                                    "输入目标主机或虚拟 IP，如 10.126.126.2"
+                                                } else {
+                                                    "Target host or virtual IP (e.g. 10.126.126.2)"
+                                                },
+             )
+                                        },
+                                        false,
+                                        true,
+                                        move |v| tcp_host.set(v),
+                                    )
+                                    .flex_1(),
+                                )
+                                .child(
+                                    app_input(
+                                        move || SharedString::from(tcp_port.get()),
+                                        move || {
+                                            SharedString::from(
+                                                if store.language() == Language::ZhCn {
+                                                    "端口"
+                                                } else {
+                                                    "Port"
+                                                },
+                                            )
+                                        },
+                                        false,
+                                        true,
+                                        move |v| tcp_port.set(v),
+                                    )
+                                    .w(px(96.0)),
+                                )
+                                .child(run_tcp_btn)
+                        })
+                        .child(
+                            when(
+                                move || store.tcp_probe_loading.get(),
+                                move || {
+                                    probe_loading_row(move || {
+                                        SharedString::from(if store.language() == Language::ZhCn {
+                                            "正在发起 TCP 握手并测量往返延迟…"
+                                        } else {
+                                            "Measuring TCP handshake latency…"
+                                        })
+                                    })
+                                },
                             )
-                        };
-                        alert_banner(
-                            if res.reachable { Tone::Connected } else { Tone::Error },
-                            SharedString::from(msg),
-                            None,
-                        )
-                        .into_element()
-                    })
-                })),
+                            .otherwise(move || {
+                                when(
+                                    move || store.probe_tcp_result.with(|r| r.is_some()),
+                                    move || {
+                                        let reachable = computed(move || {
+                                            store
+                                                .probe_tcp_result
+                                                .with(|r| r.as_ref().is_some_and(|x| x.reachable))
+                                        });
+                                        let msg = move || {
+                                            let is_zh = store.language() == Language::ZhCn;
+                                            store
+                                                .probe_tcp_result
+                                                .with(|r| {
+                                                    r.as_ref().map(|res| {
+                                                        if res.reachable {
+                                                            format!(
+                                                                "{} {} · RTT {:.1} ms ({})",
+                                                                if is_zh {
+                                                                    "可达"
+                                                                } else {
+                                                                    "Reachable"
+                                                                },
+                                                                res.target,
+                                                                res.rtt_ms.unwrap_or(0.0),
+                                                                res.resolved_addr
+                                                                    .clone()
+                                                                    .unwrap_or_default()
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "{} {} · {}",
+                                                                if is_zh {
+                                                                    "不可达"
+                                                                } else {
+                                                                    "Unreachable"
+                                                                },
+                                                                res.target,
+                                                                res.error.clone().unwrap_or_else(
+                                                                    || "connect failed".into()
+                                                                )
+                                                            )
+                                                        }
+                                                    })
+                                                })
+                                                .unwrap_or_default()
+                                        };
+                                        when(reachable, {
+                                            let m = msg;
+                                            move || {
+                                                alert_banner(
+                                                    Tone::Connected,
+                                                    move || SharedString::from(m()),
+                                                    None,
+                                                )
+                                            }
+                                        })
+                                        .otherwise(move || {
+                                            alert_banner(
+                                                Tone::Error,
+                                                move || SharedString::from(msg()),
+                                                None,
+                                            )
+                                        })
+                                    },
+                                )
+                            }),
+                        ),
                 ),
         )
         .child(
@@ -674,12 +1201,37 @@ fn tools_tab(store: AppStore, form: DeviceForm) -> AnyElement {
                 .test_id("diag-my-public-ip-card")
                 .w_full()
                 .gap(px(8.0))
-                .child(section_head("我的公网 IP (My Public IP)", None))
+                .child(section_head(
+                    move || {
+                        SharedString::from(if store.language() == Language::ZhCn {
+                            "我的公网 IP (My Public IP)"
+                        } else {
+                            "My Public IP (RFC 5389 STUN)"
+                        })
+                    },
+                    None,
+                ))
                 .child(
                     diag_surface(form)
                         .p(px(16.0))
                         .gap(px(10.0))
-                        .child(
+                        .child(if is_phone {
+                            view()
+                                .w_full()
+                                .gap(px(10.0))
+                                .child(
+                                    text(move || {
+                                        if store.language() == Language::ZhCn {
+                                            "通过 RFC 5389 STUN 查询当前出口公网地址（支持隐私遮罩）"
+                                        } else {
+                                            "Query external public IP via RFC 5389 STUN (respects Privacy Vault)"
+                                        }
+                                    })
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(theme::muted_fg),
+                                )
+                                .child(run_pub_ip_btn.w_full())
+                        } else {
                             view()
                                 .w_full()
                                 .flex_row()
@@ -688,70 +1240,118 @@ fn tools_tab(store: AppStore, form: DeviceForm) -> AnyElement {
                                 .justify_between()
                                 .gap(px(8.0))
                                 .child(
-                                    text("通过 RFC 5389 STUN 查询当前出口公网地址（支持隐私遮罩）")
-                                        .text_size(px(font_size::CAPTION))
-                                        .text_color(theme::muted_fg),
+                                    text(move || {
+                                        if store.language() == Language::ZhCn {
+                                            "通过 RFC 5389 STUN 查询当前出口公网地址（支持隐私遮罩）"
+                                        } else {
+                                            "Query external public IP via RFC 5389 STUN (respects Privacy Vault)"
+                                        }
+                                    })
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(theme::muted_fg),
                                 )
-                                .child(
-                                    app_button_icon(
-                                        ButtonKind::Primary,
-                                        ButtonSize::Md,
-                                        Icon::Globe,
-                                        move || SharedString::from(store.t("action.my_public_ip")),
-                                        move || store.query_my_public_ip(),
-                                    )
-                                    .test_id("diag-my-public-ip-btn"),
-                                ),
-                        )
-                        .child(dynamic(move || {
-                            let res_opt = store.my_public_ip_result.get();
-                            let masked = store.is_privacy_masked();
-                            untracked(move || {
-                                let Some(res) = res_opt else {
-                                    return view().into_element();
-                                };
-                                if let Some(ip) = res.ip {
-                                    let shown = theme::mask_ip(&ip, masked);
-                                    let ip_copy = ip.clone();
-                                    let detail = format!(
-                                        "{shown} · {} · {:.1} ms",
-                                        res.source,
-                                        res.rtt_ms.unwrap_or(0.0)
-                                    );
-                                    alert_banner(
-                                        Tone::Connected,
-                                        SharedString::from(detail),
-                                        Some(
-                                            app_button_icon(
-                                                ButtonKind::Ghost,
-                                                ButtonSize::Xs,
-                                                Icon::Copy,
-                                                "复制",
+                                .child(run_pub_ip_btn)
+                        })
+                        .child(
+                            when(
+                                move || store.public_ip_loading.get(),
+                                move || {
+                                    probe_loading_row(move || {
+                                        SharedString::from(if store.language() == Language::ZhCn {
+                                            "正在通过 STUN 服务器查询出口公网地址…"
+                                        } else {
+                                            "Querying external public IP via STUN…"
+                                        })
+                                    })
+                                },
+                            )
+                            .otherwise(move || {
+                                when(
+                                    move || store.my_public_ip_result.with(|r| r.is_some()),
+                                    move || {
+                                        let has_ip = computed(move || {
+                                            store
+                                                .my_public_ip_result
+                                                .with(|r| r.as_ref().is_some_and(|x| x.ip.is_some()))
+                                        });
+                                        when(has_ip, move || {
+                                            alert_banner(
+                                                Tone::Connected,
                                                 move || {
-                                                    store.copy_text(
-                                                        ip_copy.clone(),
-                                                        "copy-pub-ip",
-                                                        "已复制公网 IP",
-                                                    );
+                                                    let masked = store.is_privacy_masked();
+                                                    let detail = store
+                                                        .my_public_ip_result
+                                                        .with(|r| {
+                                                            r.as_ref().map(|res| {
+                                                                let ip = res
+                                                                    .ip
+                                                                    .as_deref()
+                                                                    .unwrap_or_default();
+                                                                let shown =
+                                                                    theme::mask_ip(ip, masked);
+                                                                format!(
+                                                                    "{shown} · {} · {:.1} ms",
+                                                                    res.source,
+                                                                    res.rtt_ms.unwrap_or(0.0)
+                                                                )
+                                                            })
+                                                        })
+                                                        .unwrap_or_default();
+                                                    SharedString::from(detail)
                                                 },
+                                                Some(
+                                                    app_button_icon(
+                                                        ButtonKind::Ghost,
+                                                        ButtonSize::Xs,
+                                                        Icon::Copy,
+                                                        move || {
+                                                            SharedString::from(store.t("action.copy"))
+                                                        },
+                                                        move || {
+                                                            if let Some(ip) = store
+                                                                .my_public_ip_result
+                                                                .with_untracked(|r| {
+                                                                    r.as_ref()
+                                                                        .and_then(|x| x.ip.clone())
+                                                                })
+                                                            {
+                                                                store.copy_text(
+                                                                    ip,
+                                                                    "copy-pub-ip",
+                                                                    store.t_untracked("toast.copied"),
+                                                                );
+                                                            }
+                                                        },
+                                                    )
+                                                    .into_element(),
+                                                ),
                                             )
-                                            .into_element(),
-                                        ),
-                                    )
-                                    .into_element()
-                                } else {
-                                    alert_banner(
-                                        Tone::Warn,
-                                        SharedString::from(format!(
-                                            "公网 IP 查询失败：{}",
-                                            res.error.unwrap_or_else(|| "timeout".into())
-                                        )),
-                                        None,
-                                    )
-                                    .into_element()
-                                }
-                            })
-                        })),
+                                        })
+                                        .otherwise(move || {
+                                            alert_banner(
+                                                Tone::Warn,
+                                                move || {
+                                                    let is_zh = store.language() == Language::ZhCn;
+                                                    let err = store
+                                                        .my_public_ip_result
+                                                        .with(|r| {
+                                                            r.as_ref()
+                                                                .and_then(|x| x.error.clone())
+                                                        })
+                                                        .unwrap_or_else(|| "timeout".into());
+                                                    SharedString::from(if is_zh {
+                                                        format!("公网 IP 查询失败：{err}")
+                                                    } else {
+                                                        format!("Public IP check failed: {err}")
+                                                    })
+                                                },
+                                                None,
+                                            )
+                                        })
+                                    },
+                                )
+                            }),
+                        ),
                 ),
         )
         .child(
@@ -763,180 +1363,330 @@ fn tools_tab(store: AppStore, form: DeviceForm) -> AnyElement {
                     diag_surface(form)
                         .p(px(16.0))
                         .gap(px(12.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
+                        .child(if is_phone {
+                            view()
+                                .w_full()
+                                .gap(px(8.0))
+                                .child(app_input(
+                                    move || SharedString::from(http_url.get()),
+                                    "输入 HTTP/HTTPS 探测地址，如 https://connect.rom.miui.com/generate_204",
+                                    false,
+                                    true,
+                                    move |v| http_url.set(v),
+                                ))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(run_http_204_btn.flex_1())
+                                        .child(run_http_custom_btn.flex_1()),
+                                )
+                        } else {
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    app_input(
+                                        move || SharedString::from(http_url.get()),
+                                        "输入 HTTP/HTTPS 探测地址，如 https://connect.rom.miui.com/generate_204",
+                                        false,
+                                        true,
+                                        move |v| http_url.set(v),
+                                    )
+                                    .flex_1(),
+                                )
+                                .child(run_http_204_btn)
+                                .child(run_http_custom_btn)
+                        })
                         .child(
-                            app_input(
-                                move || SharedString::from(http_url.get()),
-                                "https://connect.rom.miui.com/generate_204",
-                                false,
-                                true,
-                                move |v| http_url.set(v),
-                            )
-                            .flex_1(),
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(app_button(
+                                    ButtonKind::Ghost,
+                                    ButtonSize::Xs,
+                                    "MIUI 204",
+                                    move || {
+                                        let u =
+                                            "https://connect.rom.miui.com/generate_204".to_string();
+                                        http_url.set(u.clone());
+                                        store.run_http_probe(u);
+                                    },
+                                ))
+                                .child(app_button(
+                                    ButtonKind::Ghost,
+                                    ButtonSize::Xs,
+                                    "gstatic 204",
+                                    move || {
+                                        let u = "https://connectivitycheck.gstatic.com/generate_204"
+                                            .to_string();
+                                        http_url.set(u.clone());
+                                        store.run_http_probe(u);
+                                    },
+                                ))
+                                .child(app_button(
+                                    ButtonKind::Ghost,
+                                    ButtonSize::Xs,
+                                    "easytier.cn",
+                                    move || {
+                                        let u = "https://easytier.cn".to_string();
+                                        http_url.set(u.clone());
+                                        store.run_http_probe(u);
+                                    },
+                                )),
                         )
                         .child(
-                            app_button(
-                                ButtonKind::Default,
-                                ButtonSize::Md,
-                                move || SharedString::from(store.t("action.http_204_test")),
+                            when(
+                                move || store.http_probe_loading.get(),
                                 move || {
-                                    let target = "https://connect.rom.miui.com/generate_204".to_string();
-                                    http_url.set(target.clone());
-                                    store.run_http_probe(target);
+                                    probe_loading_row(move || {
+                                        SharedString::from(if store.language() == Language::ZhCn {
+                                            "正在执行 HTTP 连通性探测…"
+                                        } else {
+                                            "Running HTTP connectivity probe…"
+                                        })
+                                    })
                                 },
                             )
-                            .test_id("diag-http-204-btn"),
+                            .otherwise(move || {
+                                when(
+                                    move || store.probe_http_result.with(|r| r.is_some()),
+                                    move || {
+                                        meta_chip(
+                                            move || {
+                                                SharedString::from(
+                                                    store
+                                                        .probe_http_result
+                                                        .with(|r| {
+                                                            r.as_ref().map(|res| {
+                                                                if res.reachable {
+                                                                    format!(
+                                                                        "HTTP {} · {:.1} ms",
+                                                                        res.status_code
+                                                                            .unwrap_or(200),
+                                                                        res.rtt_ms.unwrap_or(0.0)
+                                                                    )
+                                                                } else {
+                                                                    res.error
+                                                                        .clone()
+                                                                        .unwrap_or_else(|| {
+                                                                            "HTTP failed".into()
+                                                                        })
+                                                                }
+                                                            })
+                                                        })
+                                                        .unwrap_or_default(),
+                                                )
+                                            },
+                                            true,
+                                        )
+                                    },
+                                )
+                            }),
                         )
-                        .child(app_button(
-                            ButtonKind::Outline,
-                            ButtonSize::Md,
-                            "HTTP 探测",
-                            move || store.run_http_probe(http_url.get_untracked()),
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(app_button(
-                            ButtonKind::Ghost,
-                            ButtonSize::Xs,
-                            "MIUI 204",
-                            move || {
-                                let u = "https://connect.rom.miui.com/generate_204".to_string();
-                                http_url.set(u.clone());
-                                store.run_http_probe(u);
-                            },
-                        ))
-                        .child(app_button(
-                            ButtonKind::Ghost,
-                            ButtonSize::Xs,
-                            "gstatic 204",
-                            move || {
-                                let u = "https://connectivitycheck.gstatic.com/generate_204".to_string();
-                                http_url.set(u.clone());
-                                store.run_http_probe(u);
-                            },
-                        ))
-                        .child(app_button(
-                            ButtonKind::Ghost,
-                            ButtonSize::Xs,
-                            "easytier.cn",
-                            move || {
-                                let u = "https://easytier.cn".to_string();
-                                http_url.set(u.clone());
-                                store.run_http_probe(u);
-                            },
-                        )),
-                )
-                .child(dynamic(move || {
-                    let res_opt = store.probe_http_result.get();
-                    untracked(move || {
-                        let Some(res) = res_opt else {
-                            return view().into_element();
-                        };
-                        let msg = if res.reachable {
-                            format!(
-                                "HTTP {} · {:.1} ms",
-                                res.status_code.unwrap_or(200),
-                                res.rtt_ms.unwrap_or(0.0)
-                            )
+                        .child(hairline())
+                        .child(if is_phone {
+                            view()
+                                .w_full()
+                                .gap(px(8.0))
+                                .child(app_input(
+                                    move || SharedString::from(dns_query.get()),
+                                    "输入域名或 <主机名>.et.net",
+                                    false,
+                                    true,
+                                    move |v| dns_query.set(v),
+                                ))
+                                .child(run_dns_btn.w_full())
                         } else {
-                            res.error.unwrap_or_else(|| "HTTP failed".into())
-                        };
-                        meta_chip(msg, true).into_element()
-                    })
-                }))
-                .child(hairline())
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    app_input(
+                                        move || SharedString::from(dns_query.get()),
+                                        "输入域名或 <主机名>.et.net",
+                                        false,
+                                        true,
+                                        move |v| dns_query.set(v),
+                                    )
+                                    .flex_1(),
+                                )
+                                .child(run_dns_btn)
+                        })
                         .child(
-                            app_input(
-                                move || SharedString::from(dns_query.get()),
-                                "域名或 <主机名>.et.net",
-                                false,
-                                true,
-                                move |v| dns_query.set(v),
+                            when(
+                                move || store.dns_probe_loading.get(),
+                                move || {
+                                    probe_loading_row(move || {
+                                        SharedString::from(if store.language() == Language::ZhCn {
+                                            "正在解析 DNS 记录…"
+                                        } else {
+                                            "Resolving DNS records…"
+                                        })
+                                    })
+                                },
                             )
-                            .flex_1(),
+                            .otherwise(move || {
+                                when(
+                                    move || store.probe_dns_result.with(|r| r.is_some()),
+                                    move || {
+                                        meta_chip(
+                                            move || {
+                                                let is_zh = store.language() == Language::ZhCn;
+                                                SharedString::from(
+                                                    store
+                                                        .probe_dns_result
+                                                        .with(|r| {
+                                                            r.as_ref().map(|res| {
+                                                                if let Some(ref err) = res.error {
+                                                                    if is_zh {
+                                                                        format!("DNS 失败：{err}")
+                                                                    } else {
+                                                                        format!(
+                                                                            "DNS failed: {err}"
+                                                                        )
+                                                                    }
+                                                                } else {
+                                                                    format!(
+                                                                        "{} ({:.1} ms)",
+                                                                        res.addresses.join(", "),
+                                                                        res.rtt_ms
+                                                                    )
+                                                                }
+                                                            })
+                                                        })
+                                                        .unwrap_or_default(),
+                                                )
+                                            },
+                                            true,
+                                        )
+                                    },
+                                )
+                            }),
                         )
-                        .child(app_button(
-                            ButtonKind::Default,
-                            ButtonSize::Md,
-                            "DNS 解析",
-                            move || store.run_dns_probe(dns_query.get_untracked()),
-                        )),
-                )
-                .child(dynamic(move || {
-                    let res_opt = store.probe_dns_result.get();
-                    untracked(move || {
-                        let Some(res) = res_opt else {
-                            return view().into_element();
-                        };
-                        let msg = if let Some(err) = res.error {
-                            format!("DNS 失败：{err}")
+                        .child(hairline())
+                        .child(if is_phone {
+                            view()
+                                .w_full()
+                                .gap(px(8.0))
+                                .child(app_input(
+                                    move || SharedString::from(stun_server.get()),
+                                    "输入 STUN 服务器，如 stun.miwifi.com:3478",
+                                    false,
+                                    true,
+                                    move |v| stun_server.set(v),
+                                ))
+                                .child(run_stun_btn.w_full())
                         } else {
-                            format!("{} ({:.1} ms)", res.addresses.join(", "), res.rtt_ms)
-                        };
-                        meta_chip(msg, true).into_element()
-                    })
-                }))
-                .child(hairline())
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    app_input(
+                                        move || SharedString::from(stun_server.get()),
+                                        "输入 STUN 服务器，如 stun.miwifi.com:3478",
+                                        false,
+                                        true,
+                                        move |v| stun_server.set(v),
+                                    )
+                                    .flex_1(),
+                                )
+                                .child(run_stun_btn)
+                        })
                         .child(
-                            app_input(
-                                move || SharedString::from(stun_server.get()),
-                                "stun.miwifi.com:3478",
-                                false,
-                                true,
-                                move |v| stun_server.set(v),
+                            when(
+                                move || store.stun_probe_loading.get(),
+                                move || {
+                                    probe_loading_row(move || {
+                                        SharedString::from(if store.language() == Language::ZhCn {
+                                            "正在通过 UDP STUN 检测 NAT 映射地址…"
+                                        } else {
+                                            "Probing UDP STUN NAT mapping…"
+                                        })
+                                    })
+                                },
                             )
-                            .flex_1(),
-                        )
-                        .child(app_button(
-                            ButtonKind::Default,
-                            ButtonSize::Md,
-                            "STUN / NAT 探测",
-                            move || store.run_stun_probe(stun_server.get_untracked()),
-                        )),
-                )
-                .child(dynamic(move || {
-                    let res_opt = store.probe_stun_result.get();
-                    untracked(move || {
-                        let Some(res) = res_opt else {
-                            return view().into_element();
-                        };
-                        let msg = if res.success {
-                            format!(
-                                "公网映射地址：{} · {:.1} ms",
-                                res.mapped_addr.unwrap_or_default(),
-                                res.rtt_ms.unwrap_or(0.0)
-                            )
-                        } else {
-                            format!("STUN 失败：{}", res.error.unwrap_or_default())
-                        };
-                        alert_banner(
-                            if res.success { Tone::Connected } else { Tone::Warn },
-                            SharedString::from(msg),
-                            None,
-                        )
-                        .into_element()
-                    })
-                })),
+                            .otherwise(move || {
+                                when(
+                                    move || store.probe_stun_result.with(|r| r.is_some()),
+                                    move || {
+                                        let ok = computed(move || {
+                                            store
+                                                .probe_stun_result
+                                                .with(|r| r.as_ref().is_some_and(|x| x.success))
+                                        });
+                                        let msg = move || {
+                                            let is_zh = store.language() == Language::ZhCn;
+                                            store
+                                                .probe_stun_result
+                                                .with(|r| {
+                                                    r.as_ref().map(|res| {
+                                                        if res.success {
+                                                            if is_zh {
+                                                                format!(
+                                                                    "公网映射地址：{} · {:.1} ms",
+                                                                    res.mapped_addr
+                                                                        .clone()
+                                                                        .unwrap_or_default(),
+                                                                    res.rtt_ms.unwrap_or(0.0)
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "Mapped address: {} · {:.1} ms",
+                                                                    res.mapped_addr
+                                                                        .clone()
+                                                                        .unwrap_or_default(),
+                                                                    res.rtt_ms.unwrap_or(0.0)
+                                                                )
+                                                            }
+                                                        } else if is_zh {
+                                                            format!(
+                                                                "STUN 失败：{}",
+                                                                res.error
+                                                                    .clone()
+                                                                    .unwrap_or_default()
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "STUN failed: {}",
+                                                                res.error
+                                                                    .clone()
+                                                                    .unwrap_or_default()
+                                                            )
+                                                        }
+                                                    })
+                                                })
+                                                .unwrap_or_default()
+                                        };
+                                        when(ok, {
+                                            let m = msg;
+                                            move || {
+                                                alert_banner(
+                                                    Tone::Connected,
+                                                    move || SharedString::from(m()),
+                                                    None,
+                                                )
+                                            }
+                                        })
+                                        .otherwise(move || {
+                                            alert_banner(
+                                                Tone::Warn,
+                                                move || SharedString::from(msg()),
+                                                None,
+                                            )
+                                        })
+                                    },
+                                )
+                            }),
+                        ),
                 ),
         )
         .child(
@@ -944,48 +1694,63 @@ fn tools_tab(store: AppStore, form: DeviceForm) -> AnyElement {
                 .w_full()
                 .gap(px(8.0))
                 .child(section_head(
-                    "生效 TOML（只读脱敏视图）",
+                    move || {
+                        SharedString::from(if store.language() == Language::ZhCn {
+                            "生效 TOML（只读脱敏视图）"
+                        } else {
+                            "Effective TOML (Read-Only Redacted)"
+                        })
+                    },
                     Some(
                         app_button_icon(
                             ButtonKind::Default,
                             ButtonSize::Sm,
                             Icon::Copy,
-                            "复制",
+                            move || SharedString::from(store.t("action.copy")),
                             move || {
                                 store.copy_text(
                                     effective_toml(),
                                     "copy-eff-toml",
-                                    "已复制脱敏生效配置",
+                                    store.t_untracked("toast.copied"),
                                 );
                             },
                         )
                         .into_element(),
                     ),
                 ))
-                .child(
-                    diag_surface(form)
-                        .p(px(12.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .h(px(260.0))
-                                .rounded(px(radius::INSET))
-                                .border_1()
-                                .border_color(theme::card_border)
-                                .overflow_hidden()
-                                .child(
-                                    code_editor()
-                                        .value(move || Some(SharedString::from(effective_toml())))
-                                        .language(Some(SharedString::from("toml")))
-                                        .read_only(true)
-                                        .line_numbers(true)
-                                        .font_size(px(12.0))
-                                        .line_height(px(18.0))
-                                        .w_full()
-                                        .h_full(),
-                                ),
+                .child(if is_phone {
+                    diag_surface(form).p(px(12.0)).child(
+                        inset_panel().p(px(12.0)).child(
+                            scroll().w_full().max_h(px(220.0)).child(
+                                text(move || SharedString::from(effective_toml()))
+                                    .font_family(mono_font())
+                                    .text_size(px(11.5))
+                                    .text_color(theme::fg),
+                            ),
                         ),
-                ),
+                    )
+                } else {
+                    diag_surface(form).p(px(12.0)).child(
+                        view()
+                            .w_full()
+                            .h(px(260.0))
+                            .rounded(px(radius::INSET))
+                            .border_1()
+                            .border_color(theme::card_border)
+                            .overflow_hidden()
+                            .child(
+                                code_editor()
+                                    .value(move || Some(SharedString::from(effective_toml())))
+                                    .language(Some(SharedString::from("toml")))
+                                    .read_only(true)
+                                    .line_numbers(true)
+                                    .font_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .w_full()
+                                    .h_full(),
+                            ),
+                    )
+                }),
         )
         .into_element()
 }

@@ -242,16 +242,17 @@ fn desktop_cside_shell_idle_preflight_connect_peers_and_command_palette() {
     app.wait_for("id:idle-ready-summary").unwrap();
     app.wait_for("id:preflight-readiness-card").unwrap();
     app.press("role:button[测试初始节点]").unwrap();
-    app.wait_for("id:preflight-readiness-card >> text:tcp://public.easytier.cn:11010")
+    app.wait_for("id:preflight-readiness-card >> text:tcp://198.51.100.10:11010")
         .unwrap();
-    app.wait_for("id:preflight-readiness-card >> text:wg://hk.public.easytier.top:11011")
+    app.wait_for("id:preflight-readiness-card >> text:wg://198.51.100.11:11011")
         .unwrap();
 
-    // 3. Flip Hero Grass-Green MasterSwitch ON -> async connect settles to `已连接`,
+    // 3. Flip Hero Grass-Green MasterSwitch ON -> async connect settles to Connected,
     //    replacing Idle summary with live telemetry & Active Peers section outside card.
     app.press("label:Toggle 工作区核心组网").unwrap();
-    app.wait_for("id:desktop-workspace >> text:已连接").unwrap();
     app.wait_for_gone("id:idle-ready-summary", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for_gone("id:master-switch >> id:loading-spinner", GONE_TIMEOUT)
         .unwrap();
     app.wait_for("活跃节点 (5)").unwrap();
 
@@ -266,8 +267,27 @@ fn desktop_cside_shell_idle_preflight_connect_peers_and_command_palette() {
 
     app.wait_for("nas-home").unwrap();
     app.wait_for("mate70-pro-ohos").unwrap();
+    let main_w_before = assert_visible_bounds(&app, "id:desktop-main-content", 1100.0, 750.0)
+        .size
+        .width
+        .0;
     app.press("text:nas-home >> nth=0").unwrap();
     app.wait_for("id:desktop-inspector-pane").unwrap();
+    let main_w_during = assert_visible_bounds(&app, "id:desktop-main-content", 1100.0, 750.0)
+        .size
+        .width
+        .0;
+    assert!(
+        (main_w_during - main_w_before).abs() < 0.5,
+        "Desktop right Peer Inspector drawer must overlay without squeezing main content width ({main_w_before} -> {main_w_during})"
+    );
+    // Strictly ONE close button inside the Peer Inspector drawer (zero duplicate `×` buttons!):
+    assert!(
+        !app.screen()
+            .matches("id:desktop-inspector-pane >> label:Close inspector >> nth=1")
+            .unwrap(),
+        "Desktop Peer Inspector drawer must render strictly 1 `Close inspector` button (no duplicate `×`)"
+    );
     app.press("id:desktop-inspector-close").unwrap();
     app.wait_for_gone("id:desktop-inspector-pane", GONE_TIMEOUT)
         .unwrap();
@@ -294,7 +314,7 @@ fn desktop_cside_shell_idle_preflight_connect_peers_and_command_palette() {
 
     // Connectors & ACL tab renders connectors and ACL rules cleanly.
     app.press("text:连接器与 ACL").unwrap();
-    app.wait_for("text:tcp://public.easytier.cn:11010").unwrap();
+    app.wait_for("text:tcp://198.51.100.10:11010").unwrap();
     app.wait_for("Allow Admin SSH").unwrap();
 
     // 5. Global `mod+k` opens Command Palette and `escape` dismisses it cleanly.
@@ -302,11 +322,12 @@ fn desktop_cside_shell_idle_preflight_connect_peers_and_command_palette() {
     app.wait_for("id:desktop-command-trigger").unwrap();
     app.press_key("escape").unwrap();
 
-    // 6. Return to Networks and flip Hero MasterSwitch OFF -> `未连接` + Idle Ready Summary restored.
+    // 6. Return to Networks and flip Hero MasterSwitch OFF -> `未连接 · 配置就绪` + Idle Ready Summary restored.
     app.press("id:sidebar-nav-networks").unwrap();
     app.wait_for("label:Toggle 工作区核心组网").unwrap();
     app.press("label:Toggle 工作区核心组网").unwrap();
-    app.wait_for("id:desktop-workspace >> text:未连接").unwrap();
+    app.wait_for("id:desktop-workspace >> text:未连接 · 配置就绪")
+        .unwrap();
     app.wait_for("id:idle-ready-summary").unwrap();
 }
 
@@ -340,15 +361,28 @@ fn desktop_single_sidebar_editor_pill_tabs_toml_split_and_env_readonly() {
         "Desktop drag bar must yield to editor-header while Config Editor is open"
     );
 
-    // 2. Verify opt-in collapsible TOML Preview split pane starts closed, toggles open & closed.
+    // 2. Verify opt-in overlay TOML Preview drawer starts closed, overlays without squeezing
+    //    `editor-pill-tabs` center position, and closes cleanly via both `×` and toggle button.
     assert!(
         !app.screen().matches("id:editor-toml-split-pane").unwrap(),
         "TOML split preview must start hidden by default in v3 single-sidebar editor"
     );
+    let tabs_x_before = assert_visible_bounds(&app, "id:editor-pill-tabs", 260.0, 26.0)
+        .origin
+        .x
+        .0;
     app.press("id:editor-toml-toggle").unwrap();
     app.wait_for("id:editor-toml-split-pane").unwrap();
     app.wait_for("TOML 实时预览").unwrap();
-    app.press("id:editor-toml-toggle").unwrap();
+    let tabs_x_during = assert_visible_bounds(&app, "id:editor-pill-tabs", 260.0, 26.0)
+        .origin
+        .x
+        .0;
+    assert!(
+        (tabs_x_during - tabs_x_before).abs() < 0.5,
+        "Overlay TOML preview drawer must NOT shift/squeeze centered form layout ({tabs_x_before} -> {tabs_x_during})"
+    );
+    app.press("id:editor-toml-split-close").unwrap();
     app.wait_for_gone("id:editor-toml-split-pane", GONE_TIMEOUT)
         .unwrap();
 
@@ -455,6 +489,7 @@ fn desktop_dedicated_preferences_window_diagnostics_and_privacy_vault() {
     for cat_id in [
         "id:prefs-cat-general",
         "id:prefs-cat-engine",
+        "id:prefs-cat-logs",
         "id:prefs-cat-privacy",
         "id:prefs-cat-about",
     ] {
@@ -516,8 +551,18 @@ fn desktop_dedicated_preferences_window_diagnostics_and_privacy_vault() {
     app.wait_for("id:prefs-detail-pane >> text:LGPL-3.0")
         .unwrap();
 
-    // 6. Close Preferences via header close button, re-open via `mod+,`, close via `press_window_close`,
-    //    and verify Sidebar engine status row opens Preferences directly on Engine + `escape` closes it.
+    // 6. Logs & Diagnostics category pane (`设置 -> 日志与诊断`).
+    app.press("id:prefs-cat-logs").unwrap();
+    app.wait_for("id:settings-logs-events-panel").unwrap();
+    app.wait_for("导出脱敏诊断包").unwrap();
+    app.wait_for("id:diag-open-log-dir").unwrap();
+    app.wait_for("id:diag-copy-log-path").unwrap();
+    app.press("id:settings-logs-switcher >> text:事件流").unwrap();
+    app.wait_for("暂无运行事件").unwrap();
+    app.press("id:settings-logs-switcher >> text:运行日志").unwrap();
+
+    // 7. Close Preferences via header close button, re-open via `mod+,`, close via `press_window_close`,
+    //    and verify Sidebar engine status row opens Preferences directly on Logs & Diagnostics + `escape` closes it.
     app.press("id:desktop-prefs-close").unwrap();
     app.wait_for_gone("id:desktop-prefs-window", GONE_TIMEOUT)
         .unwrap();
@@ -533,31 +578,26 @@ fn desktop_dedicated_preferences_window_diagnostics_and_privacy_vault() {
 
     app.press("id:desktop-engine-status-btn").unwrap();
     app.wait_for("id:desktop-prefs-window").unwrap();
-    app.wait_for("运行模式与后台服务").unwrap();
+    app.wait_for("id:settings-logs-events-panel").unwrap();
     app.press_key("escape").unwrap();
     app.wait_for_gone("id:desktop-prefs-window", GONE_TIMEOUT)
         .unwrap();
 
-    // 7. Diagnostics & Logs: flush 36pt toolbar, v3 Events Empty State, Live Logs, Network Tools.
+    // 8. Primary Tab 3 (`工具` / `网络工具`): pure Network Tools workspace + `"查看运行日志 ›"` shortcut.
     app.press("id:sidebar-nav-diagnostics").unwrap();
     app.wait_for("id:diag-flush-toolbar").unwrap();
-    app.wait_for("事件流").unwrap();
-    app.wait_for("运行日志").unwrap();
-    app.wait_for("网络工具").unwrap();
-    app.wait_for("暂无运行事件").unwrap();
-    app.wait_for("连接当前网络").unwrap();
-
-    app.press("id:diag-flush-toolbar >> text:运行日志").unwrap();
-    app.wait_for("导出脱敏诊断包").unwrap();
-    app.wait_for("id:diag-open-log-dir").unwrap();
-    app.wait_for("id:diag-copy-log-path").unwrap();
-
-    app.press("id:diag-flush-toolbar >> text:网络工具").unwrap();
+    app.wait_for("id:diag-view-logs-btn").unwrap();
     app.wait_for("id:diag-my-public-ip-card").unwrap();
     app.wait_for("id:diag-my-public-ip-btn").unwrap();
     app.wait_for("id:diag-http-204-btn").unwrap();
     app.wait_for("TCP 连通性与延迟探测").unwrap();
     app.wait_for("生效 TOML（只读脱敏视图）").unwrap();
+    app.press("id:diag-view-logs-btn").unwrap();
+    app.wait_for("id:desktop-prefs-window").unwrap();
+    app.wait_for("id:settings-logs-events-panel").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("id:desktop-prefs-window", GONE_TIMEOUT)
+        .unwrap();
 }
 
 // ============================================================================
@@ -592,12 +632,22 @@ fn pad_foldable_landscape_crease_and_portrait_touch_targets() {
     landscape.wait_for("工作区核心组网").unwrap();
     landscape.wait_for("家庭实验室 NAS").unwrap();
 
-    // Navigate Pad Landscape expanded sidebar tabs smoothly.
+    // Navigate Pad Landscape expanded sidebar tabs smoothly, including Tools -> `查看运行日志 ›`
+    // landing directly on `SettingsCategory::Logs` inside `pad-settings-category-tabs`!
     landscape.press("id:pad-sb-peers").unwrap();
     landscape.wait_for("子网路由").unwrap();
     landscape.press("id:pad-sb-diagnostics").unwrap();
-    landscape.wait_for("事件流").unwrap();
-    landscape.press("id:pad-sb-settings").unwrap();
+    landscape.wait_for("TCP 连通性与延迟探测").unwrap();
+    landscape.press("id:diag-view-logs-btn").unwrap();
+    landscape.wait_for("id:pad-settings-category-tabs").unwrap();
+    landscape.wait_for("id:settings-logs-events-panel").unwrap();
+    assert!(
+        !landscape.screen().matches("text:外观与语言").unwrap(),
+        "Pad `查看运行日志 ›` must switch directly to `日志与诊断` category instead of stacking General on top"
+    );
+    landscape
+        .press("id:pad-settings-category-tabs >> text:通用")
+        .unwrap();
     landscape.wait_for("外观与语言").unwrap();
     landscape.press("id:pad-sb-networks").unwrap();
     landscape.wait_for("工作区核心组网").unwrap();
@@ -647,16 +697,20 @@ fn phone_harmonyos_borderless_home_pushed_chart_and_navstack() {
         ReservedRegions::NONE,
     );
 
-    // 1. Clean Phone root mounts with 28pt Large Title `网络` + `+`, borderless Idle Hero,
-    //    `我的网络`, and translucent glass 4-tab bar.
+    // 1. Clean headerless Phone root mounts with borderless Idle Hero, `我的网络` + `+ 新建`
+    //    section head action, and translucent glass 4-tab bar (zero oversized 28pt root header).
     app.wait_for("id:shell-phone").unwrap();
     app.wait_for("id:phone-root-page").unwrap();
-    app.wait_for("id:phone-root-header").unwrap();
     app.wait_for("id:phone-header-new-btn").unwrap();
     app.wait_for("id:phone-tab-bar").unwrap();
     app.wait_for("工作区核心组网").unwrap();
     app.wait_for("家庭实验室 NAS").unwrap();
     app.wait_for("配置详情与节点预检").unwrap();
+
+    assert!(
+        !app.screen().matches("id:phone-root-header").unwrap(),
+        "Phone root tabs must remain headerless without redundant 28pt Large Title"
+    );
 
     assert!(
         !app.screen().matches("id:phone-back-btn").unwrap(),
@@ -672,11 +726,19 @@ fn phone_harmonyos_borderless_home_pushed_chart_and_navstack() {
     );
 
     // 2. Flip Hero 52×30pt Grass-Green MasterSwitch ON -> async connect settles to Connected,
-    //    surfacing HarmonyOS LIVE_VIEW top capsule pill + 2-col live rate tiles + details CTA!
+    //    surfacing 2-col live rate tiles + details CTA on Networks (without duplicate LIVE_VIEW pill),
+    //    while `Peers` / `Diagnostics` tabs display the compact HarmonyOS LIVE_VIEW capsule pill!
     app.press("label:Toggle 工作区核心组网").unwrap();
-    app.wait_for("id:phone-ohos-live-view-pill").unwrap();
     app.wait_for("下行速率").unwrap();
     app.wait_for("上行速率").unwrap();
+    app.wait_for("连接详情 · 5 节点 · 4 路由").unwrap();
+    assert!(
+        !app.screen().matches("id:phone-ohos-live-view-pill").unwrap(),
+        "LIVE_VIEW capsule pill must hide on Networks tab to avoid duplicating Hero telemetry"
+    );
+    app.press("id:phone-tab-peers").unwrap();
+    app.wait_for("id:phone-ohos-live-view-pill").unwrap();
+    app.press("id:phone-tab-networks").unwrap();
     app.wait_for("连接详情 · 5 节点 · 4 路由").unwrap();
 
     // 3. Push Connection Details sub-page -> mounts live wave chart (`id:phone-conn-detail-chart`),
@@ -713,10 +775,17 @@ fn phone_harmonyos_borderless_home_pushed_chart_and_navstack() {
     app.wait_for("id:phone-editor-header").unwrap();
     app.wait_for("id:phone-editor-cancel").unwrap();
     app.wait_for("id:phone-editor-save").unwrap();
-    app.wait_for("备注名称 (display_name)").unwrap();
-    app.wait_for("本机主机名 (hostname)").unwrap();
+    app.wait_for("备注名称").unwrap();
+    app.wait_for("本机主机名").unwrap();
+    app.wait_for("使用系统虚拟网卡 (TUN)").unwrap();
     app.wait_for("认证模式").unwrap();
     app.wait_for("DHCPv6 自动分配").unwrap();
+    for snake_jargon in ["(display_name)", "(hostname)", "(dhcp_ipv4_cidr)"] {
+        assert!(
+            !app.screen().shows(snake_jargon),
+            "Phone editor must not expose programmer snake_case `{snake_jargon}`"
+        );
+    }
     assert!(
         !app.screen().matches("id:phone-tab-bar").unwrap(),
         "`phone-tab-bar` must be hidden while Phone Root Editor is pushed"
@@ -726,14 +795,64 @@ fn phone_harmonyos_borderless_home_pushed_chart_and_navstack() {
     app.wait_for_gone("id:phone-page-editor-root", GONE_TIMEOUT)
         .unwrap();
 
-    // 5. Switch to Settings tab -> verify HarmonyOS Live View, Core Log Level, Backup, Split Tunnel & About.
+    // 5. Switch to Settings tab -> verify nsh-music Level-1 grouped list (zero segmented_control tabs!)
+    //    and drill down into Appearance, Tunnel, SplitTunnel, Privacy (with Top Tip bounds < 120pt) & About.
     app.press("id:phone-tab-settings").unwrap();
+    app.wait_for("id:phone-settings-list").unwrap();
+    app.wait_for("id:phone-settings-row-appearance").unwrap();
+    app.wait_for("id:phone-settings-row-tunnel").unwrap();
+    app.wait_for("id:phone-settings-row-split-tunnel").unwrap();
+    app.wait_for("id:phone-settings-row-logs").unwrap();
+    app.wait_for("id:phone-settings-row-privacy").unwrap();
+    app.wait_for("id:phone-settings-row-about").unwrap();
+    assert!(
+        !app.screen().matches("id:phone-settings-list >> role:tablist").unwrap(),
+        "Phone Level-1 Settings must not contain any segmented_control tablist"
+    );
+
+    // Drill into `运行日志与事件` -> zero segmented_control tablist on Level-2 either!
+    app.press("id:phone-settings-row-logs").unwrap();
+    app.wait_for("id:phone-page-settings-logs").unwrap();
+    app.wait_for("id:settings-logs-events-panel").unwrap();
+    assert!(
+        !app.screen().matches("id:phone-page-settings-logs >> role:tablist").unwrap(),
+        "Phone Level-2 Logs & Events sub-page must not contain any segmented_control tablist"
+    );
+    assert!(!app.screen().matches("id:phone-tab-bar").unwrap());
+    app.back().unwrap();
+    app.wait_for("id:phone-tab-bar").unwrap();
+    app.wait_for_gone("id:phone-page-settings-logs", GONE_TIMEOUT)
+        .unwrap();
+
+    // Drill into `外观与语言`
+    app.press("id:phone-settings-row-appearance").unwrap();
+    app.wait_for("id:phone-page-settings-appearance").unwrap();
+    app.wait_for("跟随系统").unwrap();
+    app.wait_for("浅色模式").unwrap();
+    app.wait_for("NSH 草绿").unwrap();
+    assert!(!app.screen().matches("id:phone-tab-bar").unwrap());
+    app.back().unwrap();
+    app.wait_for("id:phone-tab-bar").unwrap();
+    app.wait_for_gone("id:phone-page-settings-appearance", GONE_TIMEOUT)
+        .unwrap();
+
+    // Drill into `隧道与运行参数`
+    app.press("id:phone-settings-row-tunnel").unwrap();
+    app.wait_for("id:phone-page-settings-tunnel").unwrap();
+    app.wait_for("Wi-Fi / 5G 切网自动重连").unwrap();
     app.wait_for("HarmonyOS 实况窗").unwrap();
     app.wait_for("核心日志级别").unwrap();
-    app.wait_for("配置备份与恢复").unwrap();
-    app.wait_for("应用分流").unwrap();
-    app.press("text:应用分流").unwrap();
+    app.wait_for("关闭").unwrap();
+    app.wait_for("调试").unwrap();
+    app.back().unwrap();
+    app.wait_for("id:phone-tab-bar").unwrap();
+    app.wait_for_gone("id:phone-page-settings-tunnel", GONE_TIMEOUT)
+        .unwrap();
+
+    // Drill into `应用分流`
+    app.press("id:phone-settings-row-split-tunnel").unwrap();
     app.wait_for("id:phone-page-split-tunnel").unwrap();
+    app.wait_for("绕过所选应用").unwrap();
     assert!(
         !app.screen().matches("id:phone-tab-bar").unwrap(),
         "`phone-tab-bar` must be hidden on pushed SplitTunnel sub-page"
@@ -743,7 +862,27 @@ fn phone_harmonyos_borderless_home_pushed_chart_and_navstack() {
     app.wait_for_gone("id:phone-page-split-tunnel", GONE_TIMEOUT)
         .unwrap();
 
-    app.press("text:关于 EasyTier").unwrap();
+    // Drill into `隐私与数据备份` & verify Top Tip (`顶部 tips`) renders at top (`bounds.y < 120.0`)
+    app.press("id:phone-settings-row-privacy").unwrap();
+    app.wait_for("id:phone-page-settings-privacy").unwrap();
+    app.wait_for("隐私保险库").unwrap();
+    app.wait_for("配置备份与恢复").unwrap();
+    app.press("text:导出全量备份 (JSON)").unwrap();
+    app.wait_for("id:top-tip-item").unwrap();
+    let tip_bounds = assert_visible_unclipped(&app, "id:top-tip-item", 200.0, 34.0);
+    assert!(
+        tip_bounds.origin.y.0 < 120.0,
+        "Top Tip (`顶部 tips`) must anchor near the top of the screen (< 120pt), got {tip_bounds:?}"
+    );
+    app.press("id:top-tip-item").unwrap();
+    app.wait_for_gone("id:top-tip-item", GONE_TIMEOUT).unwrap();
+    app.back().unwrap();
+    app.wait_for("id:phone-tab-bar").unwrap();
+    app.wait_for_gone("id:phone-page-settings-privacy", GONE_TIMEOUT)
+        .unwrap();
+
+    // Drill into `关于 EasyTier`
+    app.press("id:phone-settings-row-about").unwrap();
     app.wait_for("id:phone-page-about").unwrap();
     assert!(
         !app.screen().matches("id:phone-tab-bar").unwrap(),
@@ -754,14 +893,21 @@ fn phone_harmonyos_borderless_home_pushed_chart_and_navstack() {
     app.wait_for_gone("id:phone-page-about", GONE_TIMEOUT)
         .unwrap();
 
-    // 6. Return to Networks and open New / Import sheet from `+` header button -> verify Scan QR + dismiss.
+    // 6. Return to Networks and open New / Import sheet from `+ 新建` button -> verify official 4 tabs + dismiss.
     app.press("id:phone-tab-networks").unwrap();
     app.wait_for("id:phone-header-new-btn").unwrap();
     app.press("id:phone-header-new-btn").unwrap();
-    app.wait_for("共享节点").unwrap();
-    app.wait_for("剪贴板/文件").unwrap();
+    app.wait_for("id:modal-new-import-tabs >> text:新建").unwrap();
+    app.wait_for("id:modal-new-import-tabs >> text:导入").unwrap();
+    app.wait_for("id:modal-new-import-tabs >> text:凭证").unwrap();
+    app.wait_for("id:modal-new-import-tabs >> text:Web").unwrap();
+    assert!(
+        !app.screen().shows("共享节点") && !app.screen().matches("id:modal-new-import-tabs >> text:公共").unwrap(),
+        "Official EasyTier v2.7.2 New/Import must not expose a third-party shared-node snapshot tab"
+    );
     app.back().unwrap();
-    app.wait_for_gone("共享节点", GONE_TIMEOUT).unwrap();
+    app.wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
+        .unwrap();
 }
 
 // ============================================================================
@@ -802,7 +948,9 @@ fn desktop_mapped_listeners_pin_and_rename_profile_roundtrip() {
     app.wait_for("id:shell-desktop").unwrap();
     app.wait_for("核心组网 (已重命名)").unwrap();
     app.press("label:Toggle 核心组网 (已重命名)").unwrap();
-    app.wait_for("id:desktop-workspace >> text:已连接").unwrap();
+    app.wait_for_gone("id:idle-ready-summary", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for("活跃节点 (5)").unwrap();
 
     app.press("id:sidebar-nav-peers").unwrap();
     app.press("text:连接器与 ACL").unwrap();
@@ -833,7 +981,9 @@ fn first_launch_empty_states_across_desktop_pad_crease_and_phone() {
     desktop.wait_for("新建网络").unwrap();
     desktop.wait_for("导入配置").unwrap();
     desktop.wait_for("快速开始").unwrap();
-    desktop.wait_for("使用社区共享节点").unwrap();
+    desktop.wait_for("导入已有配置").unwrap();
+    desktop.wait_for("使用临时凭证接入").unwrap();
+    desktop.wait_for("连接配置服务器 (Web)").unwrap();
 
     assert!(
         !desktop.screen().matches("id:sidebar-add-network-btn").unwrap(),
@@ -844,10 +994,10 @@ fn first_launch_empty_states_across_desktop_pad_crease_and_phone() {
         "drag bar must hide duplicate `+ 新建` button when Networks is in First-Launch Empty State"
     );
 
-    // Quick-Start row jumps straight into New / Import -> Shared Nodes tab.
-    desktop.press("text:使用社区共享节点").unwrap();
+    // Quick-Start row jumps straight into New / Import -> Clipboard/File tab.
+    desktop.press("text:导入已有配置").unwrap();
     desktop.wait_for("新建 / 导入").unwrap();
-    desktop.wait_for("可转发").unwrap();
+    desktop.wait_for("id:modal-new-import-clip").unwrap();
     desktop.press_key("escape").unwrap();
     drop(desktop);
 
@@ -880,7 +1030,7 @@ fn first_launch_empty_states_across_desktop_pad_crease_and_phone() {
     pad.wait_for("快速开始").unwrap();
     drop(pad);
 
-    // 3. HarmonyOS Phone (390x844): 68pt circular aura, 48pt full-pill CTA, zero-truncation rows.
+    // 3. HarmonyOS Phone (390x844): 68pt circular aura, 48pt full-pill CTA, official Quick-Start rows.
     let mut phone = start_viewport_with::<EmptySeedApp>(
         390.0,
         844.0,
@@ -893,9 +1043,9 @@ fn first_launch_empty_states_across_desktop_pad_crease_and_phone() {
     phone.wait_for("id:first-launch-empty").unwrap();
     phone.wait_for("尚未配置 EasyTier 网络").unwrap();
     phone.wait_for("新建或加入网络").unwrap();
-    phone.wait_for("免费公益节点，开箱即用").unwrap();
-    phone.wait_for("支持链接、TOML 与扫码").unwrap();
-    phone.wait_for("托管凭证快速接入").unwrap();
+    phone.wait_for("导入已有配置").unwrap();
+    phone.wait_for("使用临时凭证接入").unwrap();
+    phone.wait_for("连接配置服务器 (Web)").unwrap();
 }
 
 // ============================================================================
@@ -952,8 +1102,19 @@ fn assert_visible_unclipped(
     layout.bounds
 }
 
-fn verify_new_import_all_5_tabs_bounds(app: &mut Headless, min_dialog_w: f32) {
-    // Tab 1: Blank / QuickCreate (`新建网络`)
+fn verify_new_import_official_4_tabs_bounds(app: &mut Headless, min_dialog_w: f32, is_phone: bool) {
+    let tab_clip_selector = if is_phone {
+        "id:modal-new-import-tabs >> text:导入"
+    } else {
+        "id:modal-new-import-tabs >> text:剪贴板/文件"
+    };
+    let tab_cred_selector = if is_phone {
+        "id:modal-new-import-tabs >> text:凭证"
+    } else {
+        "id:modal-new-import-tabs >> text:临时凭证"
+    };
+
+    // Tab 1: Blank / QuickCreate (`新建网络` / `新建`) — zero snapshot peer URI prefill!
     app.wait_for("id:adaptive-dialog-surface").unwrap();
     let dialog_node_id = app.screen().id("id:adaptive-dialog-surface").unwrap();
     let tabs_node_id = app.screen().id("id:modal-new-import-tabs").unwrap();
@@ -963,6 +1124,14 @@ fn verify_new_import_all_5_tabs_bounds(app: &mut Headless, min_dialog_w: f32) {
     assert_visible_bounds(app, "id:modal-new-import-quick", min_dialog_w - 48.0, 180.0);
     assert_visible_unclipped(app, "role:button[随机生成]", 40.0, 20.0);
     assert_visible_unclipped(app, "role:button[保存并连接]", 60.0, 26.0);
+    assert_eq!(
+        app.screen()
+            .input_field_text("id:modal-qc-peer-input")
+            .unwrap()
+            .unwrap_or_default(),
+        "",
+        "Official EasyTier v2.7.2 QuickCreate must initialize `qc_peer` empty (zero snapshot URIs)"
+    );
 
     // Click `随机生成` -> verify secret input value updates reactively on each click
     app.press("role:button[随机生成]").unwrap();
@@ -1018,16 +1187,8 @@ fn verify_new_import_all_5_tabs_bounds(app: &mut Headless, min_dialog_w: f32) {
         "DHCP switch must reactively flip back to checked=True"
     );
 
-    // Tab 2: SharedNodes (`共享节点`)
-    app.press("id:modal-new-import-tabs >> text:共享节点").unwrap();
-    app.wait_for("id:modal-new-import-public").unwrap();
-    assert_visible_unclipped(app, "id:adaptive-dialog-surface", min_dialog_w, 280.0);
-    assert_visible_unclipped(app, "id:adaptive-dialog-scroll", min_dialog_w - 8.0, 160.0);
-    assert_visible_bounds(app, "id:modal-new-import-public", min_dialog_w - 48.0, 140.0);
-    assert_visible_unclipped(app, "role:button[选用] >> nth=0", 24.0, 20.0);
-
-    // Tab 3: ClipboardOrFile (`剪贴板/文件`) -> verify reactive invalid error & valid `Detected:` pill
-    app.press("id:modal-new-import-tabs >> text:剪贴板/文件").unwrap();
+    // Tab 2: ClipboardOrFile (`剪贴板/文件` / `导入`) -> verify crimson `form-field-error` & valid `Detected:` pill
+    app.press(tab_clip_selector).unwrap();
     app.wait_for("id:modal-new-import-clip").unwrap();
     assert_visible_unclipped(app, "id:adaptive-dialog-surface", min_dialog_w, 230.0);
     assert_visible_unclipped(app, "id:adaptive-dialog-scroll", min_dialog_w - 8.0, 100.0);
@@ -1035,7 +1196,7 @@ fn verify_new_import_all_5_tabs_bounds(app: &mut Headless, min_dialog_w: f32) {
     assert_visible_unclipped(app, "role:button[从剪贴板粘贴]", 60.0, 22.0);
     assert_visible_unclipped(app, "role:button[扫码导入]", 50.0, 22.0);
 
-    // Invalid text -> commit `导入` -> `modal-new-import-clip-err` renders reactively
+    // Invalid text -> commit `导入配置` -> crimson `form-field-error` + Top Tip renders above modal/sheet!
     app.set_clipboard(Some(":::not-valid:::".to_string()));
     app.press("role:button[从剪贴板粘贴]").unwrap();
     assert_eq!(
@@ -1045,11 +1206,15 @@ fn verify_new_import_all_5_tabs_bounds(app: &mut Headless, min_dialog_w: f32) {
         Some(":::not-valid:::")
     );
     app.press("role:button[导入配置]").unwrap();
-    app.wait_for("id:modal-new-import-clip-err").unwrap();
-    assert_visible_unclipped(app, "id:modal-new-import-clip-err", 40.0, 12.0);
+    app.wait_for("id:form-field-error").unwrap();
+    app.wait_for("id:top-tip-item").unwrap();
+    assert_visible_unclipped(app, "id:form-field-error", 60.0, 12.0);
+    assert_visible_unclipped(app, "id:top-tip-item", 180.0, 34.0);
+    app.press("id:top-tip-item").unwrap();
+    app.wait_for_gone("id:top-tip-item", GONE_TIMEOUT).unwrap();
 
-    // Valid CLI import text -> `Detected:` pill renders reactively, input updates, and error clears
-    let valid_cli = "easytier-core --network-name demo-mesh -p tcp://public.easytier.cn:11010 -d";
+    // Valid CLI import text -> `Detected:` pill renders reactively, input updates, and crimson error clears
+    let valid_cli = "easytier-core --network-name demo-mesh -p tcp://198.51.100.10:11010 -d";
     app.set_clipboard(Some(valid_cli.to_string()));
     app.press("role:button[从剪贴板粘贴]").unwrap();
     app.wait_for("id:modal-new-import-detected").unwrap();
@@ -1061,19 +1226,19 @@ fn verify_new_import_all_5_tabs_bounds(app: &mut Headless, min_dialog_w: f32) {
     );
     assert_visible_unclipped(app, "id:modal-new-import-detected", 80.0, 18.0);
     assert!(
-        !app.screen().matches("id:modal-new-import-clip-err").unwrap(),
-        "pasting valid import text must clear `modal-new-import-clip-err`"
+        !app.screen().matches("id:form-field-error").unwrap(),
+        "pasting valid import text must clear `form-field-error`"
     );
 
-    // Tab 4: TempCredential (`临时凭证`)
-    app.press("id:modal-new-import-tabs >> text:临时凭证").unwrap();
+    // Tab 3: TempCredential (`临时凭证` / `凭证`)
+    app.press(tab_cred_selector).unwrap();
     app.wait_for("id:modal-new-import-cred").unwrap();
     assert_visible_unclipped(app, "id:adaptive-dialog-surface", min_dialog_w, 300.0);
     assert_visible_unclipped(app, "id:adaptive-dialog-scroll", min_dialog_w - 8.0, 170.0);
     assert_visible_bounds(app, "id:modal-new-import-cred", min_dialog_w - 48.0, 140.0);
     assert_visible_unclipped(app, "role:button[使用凭证加入]", 60.0, 26.0);
 
-    // Tab 5: ConfigServer (`Web`) -> verify zero dialog/tab-bar remount across all 5 tab switches!
+    // Tab 4: ConfigServer (`Web`) -> verify zero dialog/tab-bar remount across all 4 tab switches!
     app.press("id:modal-new-import-tabs >> text:Web").unwrap();
     app.wait_for("id:modal-new-import-server").unwrap();
     assert_visible_unclipped(app, "id:adaptive-dialog-surface", min_dialog_w, 220.0);
@@ -1083,12 +1248,12 @@ fn verify_new_import_all_5_tabs_bounds(app: &mut Headless, min_dialog_w: f32) {
     assert_eq!(
         app.screen().id("id:adaptive-dialog-surface").unwrap(),
         dialog_node_id,
-        "switching all 5 NewImport tabs must NEVER remount `adaptive-dialog-surface`"
+        "switching all 4 official NewImport tabs must NEVER remount `adaptive-dialog-surface`"
     );
     assert_eq!(
         app.screen().id("id:modal-new-import-tabs").unwrap(),
         tabs_node_id,
-        "switching all 5 NewImport tabs must NEVER remount `modal-new-import-tabs`"
+        "switching all 4 official NewImport tabs must NEVER remount `modal-new-import-tabs`"
     );
 }
 
@@ -1168,9 +1333,9 @@ fn all_modals_sheets_command_palette_preferences_and_scrolls_have_nonzero_bounds
     assert_visible_bounds(&desktop, "id:idle-ready-summary", 400.0, 40.0);
     assert_visible_bounds(&desktop, "id:preflight-readiness-card", 400.0, 80.0);
 
-    // 1. Top `+ 新建` (`id:titlebar-new-btn`) -> ModalKind::NewImport (all 5 tabs)
+    // 1. Top `+ 新建` (`id:titlebar-new-btn`) -> ModalKind::NewImport (all 4 official tabs)
     desktop.press("id:titlebar-new-btn").unwrap();
-    verify_new_import_all_5_tabs_bounds(&mut desktop, 480.0);
+    verify_new_import_official_4_tabs_bounds(&mut desktop, 480.0, false);
     desktop.press("label:Close dialog").unwrap();
     desktop
         .wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
@@ -1195,7 +1360,9 @@ fn all_modals_sheets_command_palette_preferences_and_scrolls_have_nonzero_bounds
     assert_visible_unclipped(&desktop, "id:adaptive-dialog-surface", 370.0, 155.0);
     assert_visible_unclipped(&desktop, "id:adaptive-dialog-scroll", 360.0, 60.0);
     assert_visible_unclipped(&desktop, "role:button[保存]", 36.0, 26.0);
-    desktop.press("role:button[取消]").unwrap();
+    desktop
+        .press("id:adaptive-dialog-footer >> role:button[取消]")
+        .unwrap();
     desktop
         .wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
         .unwrap();
@@ -1207,7 +1374,9 @@ fn all_modals_sheets_command_palette_preferences_and_scrolls_have_nonzero_bounds
     assert_visible_unclipped(&desktop, "id:adaptive-dialog-surface", 370.0, 130.0);
     assert_visible_unclipped(&desktop, "id:adaptive-dialog-scroll", 360.0, 36.0);
     assert_visible_unclipped(&desktop, "role:button[删除]", 36.0, 26.0);
-    desktop.press("role:button[取消]").unwrap();
+    desktop
+        .press("id:adaptive-dialog-footer >> role:button[取消]")
+        .unwrap();
     desktop
         .wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
         .unwrap();
@@ -1215,8 +1384,9 @@ fn all_modals_sheets_command_palette_preferences_and_scrolls_have_nonzero_bounds
     // 4. Connect network -> ModalKind::AddWgClient & ModalKind::WgClientQr + Peer Inspector
     desktop.press("label:Toggle 工作区核心组网").unwrap();
     desktop
-        .wait_for("id:desktop-workspace >> text:已连接")
+        .wait_for_gone("id:idle-ready-summary", GONE_TIMEOUT)
         .unwrap();
+    desktop.wait_for("活跃节点 (5)").unwrap();
     desktop.press("id:sidebar-nav-peers").unwrap();
     desktop.wait_for("id:peers-search-input").unwrap();
     let search_input_id = desktop.screen().id("id:peers-search-input").unwrap();
@@ -1251,7 +1421,9 @@ fn all_modals_sheets_command_palette_preferences_and_scrolls_have_nonzero_bounds
     assert_visible_unclipped(&desktop, "id:adaptive-dialog-surface", 370.0, 260.0);
     assert_visible_unclipped(&desktop, "id:adaptive-dialog-scroll", 360.0, 160.0);
     assert_visible_bounds(&desktop, "id:modal-add-wg-body", 330.0, 140.0);
-    desktop.press("role:button[取消]").unwrap();
+    desktop
+        .press("id:adaptive-dialog-footer >> role:button[取消]")
+        .unwrap();
     desktop
         .wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
         .unwrap();
@@ -1287,11 +1459,8 @@ fn all_modals_sheets_command_palette_preferences_and_scrolls_have_nonzero_bounds
         .wait_for_gone("id:desktop-prefs-window", GONE_TIMEOUT)
         .unwrap();
 
-    // 7. Audited Editor & Diagnostics code_editor / scroll views
+    // 7. Audited Editor & Network Tools (`工具`) code_editor / scroll views
     desktop.press("id:sidebar-nav-diagnostics").unwrap();
-    desktop
-        .press("id:diag-flush-toolbar >> text:网络工具")
-        .unwrap();
     desktop.wait_for("id:diag-my-public-ip-card").unwrap();
     assert_visible_bounds(&desktop, "id:diag-my-public-ip-card", 400.0, 60.0);
 
@@ -1320,7 +1489,7 @@ fn all_modals_sheets_command_palette_preferences_and_scrolls_have_nonzero_bounds
     );
     pad.wait_for("id:shell-pad-landscape").unwrap();
     pad.press("id:pad-new-btn").unwrap();
-    verify_new_import_all_5_tabs_bounds(&mut pad, 480.0);
+    verify_new_import_official_4_tabs_bounds(&mut pad, 480.0, false);
     pad.press("label:Close dialog").unwrap();
     pad.wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
         .unwrap();
@@ -1347,9 +1516,9 @@ fn all_modals_sheets_command_palette_preferences_and_scrolls_have_nonzero_bounds
     );
     phone.wait_for("id:shell-phone").unwrap();
 
-    // 1. Phone Bottom Sheet: ModalKind::NewImport (all 5 tabs)
+    // 1. Phone Bottom Sheet: ModalKind::NewImport (all 4 official tabs)
     phone.press("id:phone-header-new-btn").unwrap();
-    verify_new_import_all_5_tabs_bounds(&mut phone, 360.0);
+    verify_new_import_official_4_tabs_bounds(&mut phone, 360.0, true);
     phone.press("label:Close").unwrap();
     phone
         .wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
@@ -1392,4 +1561,552 @@ fn all_modals_sheets_command_palette_preferences_and_scrolls_have_nonzero_bounds
     phone
         .wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
         .unwrap();
+}
+
+// ============================================================================
+// 9. Narrow 360x780 Phone Universal Layout Audit & HarmonyOS 2-in-1 Preferences
+// ============================================================================
+
+#[test]
+fn phone_narrow_360x780_universal_mobile_layout_and_zero_overflow_audit() {
+    let _guard = IsolatedStateGuard::acquire();
+    let mut app = start_viewport(
+        360.0,
+        780.0,
+        Os::Android,
+        Some("harmonyos"),
+        Idiom::Phone,
+        ReservedRegions::NONE,
+    );
+
+    // 1. Headerless 360pt Phone Home + Pre-Flight inside ConnectionDetails (2-col equal buttons)
+    app.wait_for("id:shell-phone").unwrap();
+    assert!(!app.screen().matches("id:phone-root-header").unwrap());
+    let new_btn = assert_visible_unclipped(&app, "id:phone-header-new-btn", 54.0, 28.0);
+    assert!(
+        new_btn.origin.x.0 + new_btn.size.width.0 <= 360.0,
+        "`phone-header-new-btn` must not overflow 360pt viewport: {new_btn:?}"
+    );
+
+    app.press("text:配置详情与节点预检").unwrap();
+    app.wait_for("id:phone-page-connection-details").unwrap();
+    app.wait_for("id:preflight-readiness-card").unwrap();
+    let preflight_bounds =
+        assert_visible_bounds(&app, "id:preflight-readiness-card", 320.0, 100.0);
+    assert!(preflight_bounds.size.width.0 <= 330.0);
+    assert_visible_unclipped(&app, "role:button[测试初始节点]", 120.0, 34.0);
+    assert_visible_unclipped(&app, "role:button[编辑配置]", 120.0, 34.0);
+    app.press("id:phone-back-btn").unwrap();
+    app.wait_for("id:phone-tab-bar").unwrap();
+
+    // 2. Narrow 360pt `+ 新建` Bottom Sheet: all 5 2-char tabs fit unclipped + 42pt equal footer buttons
+    app.press("id:phone-header-new-btn").unwrap();
+    app.wait_for("id:modal-new-import-tabs").unwrap();
+    let tabs_bounds = assert_visible_unclipped(&app, "id:modal-new-import-tabs", 320.0, 32.0);
+    assert!(
+        tabs_bounds.size.width.0 <= 332.0,
+        "5-tab segmented control must fit within 360pt sheet body: {tabs_bounds:?}"
+    );
+    let cancel_b = assert_visible_unclipped(&app, "role:button[取消]", 140.0, 40.0);
+    let save_b = assert_visible_unclipped(&app, "role:button[保存并连接]", 140.0, 40.0);
+    assert!(
+        (cancel_b.size.width.0 - save_b.size.width.0).abs() < 4.0,
+        "Phone sheet footer buttons should share equal flex_1 width: {cancel_b:?} vs {save_b:?}"
+    );
+    app.press("label:Close").unwrap();
+    app.wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
+        .unwrap();
+
+    // 3. Connect on 360pt Phone -> ConnectionDetails borderless active peers -> drill down to PeerDetail!
+    app.press("label:Toggle 工作区核心组网").unwrap();
+    app.wait_for("连接详情 · 5 节点 · 4 路由").unwrap();
+    app.press("text:连接详情 · 5 节点 · 4 路由").unwrap();
+    app.wait_for("id:phone-page-connection-details").unwrap();
+    app.wait_for("id:phone-conn-detail-chart").unwrap();
+    app.wait_for("text:nas-home").unwrap();
+    app.press("text:nas-home").unwrap();
+    app.wait_for("id:phone-page-peer-detail").unwrap();
+    assert!(
+        !app.screen().matches("label:Close inspector").unwrap(),
+        "Phone pushed PeerDetail must not render desktop `×` close inspector icon"
+    );
+    app.press("id:phone-back-btn").unwrap();
+    app.wait_for("id:phone-page-connection-details").unwrap();
+    app.press("id:phone-back-btn").unwrap();
+    app.wait_for("id:phone-tab-bar").unwrap();
+
+    // 4. Peers, Network Tools (`工具`), `设置 -> 运行日志与事件`, & Editor Subpages on 360pt
+    app.press("id:phone-tab-peers").unwrap();
+    app.wait_for("id:peers-search-input").unwrap();
+    let search_b = assert_visible_unclipped(&app, "id:peers-search-input", 320.0, 36.0);
+    assert!(search_b.size.width.0 <= 332.0);
+
+    app.press("id:phone-tab-diagnostics").unwrap();
+    app.wait_for("id:diag-my-public-ip-btn").unwrap();
+    let pub_ip_btn = assert_visible_bounds(&app, "id:diag-my-public-ip-btn", 280.0, 34.0);
+    assert!(pub_ip_btn.size.width.0 <= 332.0);
+    app.press("id:diag-view-logs-btn").unwrap();
+    app.wait_for("id:phone-page-settings-logs").unwrap();
+    app.wait_for("role:button[暂停]").unwrap();
+    assert_visible_unclipped(&app, "role:button[暂停]", 70.0, 30.0);
+    app.wait_for("id:diag-event-row >> nth=0").unwrap();
+    let ev_sum = assert_visible_bounds(&app, "id:diag-event-summary >> nth=0", 80.0, 14.0);
+    let ev_ts = assert_visible_bounds(&app, "id:diag-event-ts >> nth=0", 40.0, 12.0);
+    assert!(
+        ev_sum.origin.x.0 + ev_sum.size.width.0 <= ev_ts.origin.x.0 + 0.5,
+        "Event summary must NEVER overlap right timestamp on 360pt Phone: summary={ev_sum:?}, ts={ev_ts:?}"
+    );
+    app.press("id:phone-back-btn").unwrap();
+    app.wait_for("id:phone-settings-list").unwrap();
+    let row_app = assert_visible_unclipped(&app, "id:phone-settings-row-appearance", 300.0, 50.0);
+    assert!(row_app.size.width.0 <= 332.0);
+    app.press("id:phone-settings-row-tunnel").unwrap();
+    app.wait_for("id:phone-page-settings-tunnel").unwrap();
+    app.wait_for("关闭").unwrap();
+    app.wait_for("警告").unwrap();
+    app.press("id:phone-back-btn").unwrap();
+    app.wait_for("id:phone-settings-list").unwrap();
+
+    app.press("id:phone-tab-networks").unwrap();
+    app.press("label:More actions").unwrap();
+    app.wait_for("role:button[编辑配置]").unwrap();
+    app.press("role:button[编辑配置]").unwrap();
+    app.wait_for("id:phone-page-editor-root").unwrap();
+    app.wait_for("id:editor-enable-tun-toggle").unwrap();
+
+    for sub_label in [
+        "初始节点",
+        "网络与子网路由",
+        "传输、加密与协议",
+        "端口转发、VPN 入口与 ACL",
+        "TOML 源码",
+    ] {
+        app.press(&format!("text:{sub_label}")).unwrap();
+        app.wait_for("id:phone-page-editor-subpage").unwrap();
+        app.press("id:phone-back-btn").unwrap();
+        app.wait_for("id:phone-page-editor-root").unwrap();
+    }
+    app.press("id:phone-editor-cancel").unwrap();
+    app.wait_for("id:phone-tab-bar").unwrap();
+}
+
+#[test]
+fn harmonyos_2in1_pc_desktop_shell_in_window_preferences_modal_and_tun_toggle() {
+    let _guard = IsolatedStateGuard::acquire();
+    // Simulates physical Huawei HarmonyOS 2-in-1 PC (`HAD-W24`, `2090×1394pt`):
+    // `DeviceForm::Desktop` while `os().is_desktop() == false`.
+    let mut app = start_viewport(
+        1360.0,
+        840.0,
+        Os::Android,
+        Some("harmonyos"),
+        Idiom::Desktop,
+        ReservedRegions::NONE,
+    );
+
+    app.wait_for("id:shell-desktop").unwrap();
+
+    // Clicking `设置` opens the centered 760×560pt in-window Preferences modal (`id:desktop-prefs-window`).
+    app.press("id:desktop-settings-trigger").unwrap();
+    app.wait_for("id:desktop-prefs-window").unwrap();
+    assert_visible_unclipped(&app, "id:desktop-prefs-window", 740.0, 540.0);
+    assert_visible_bounds(&app, "id:prefs-sidebar", 180.0, 480.0);
+    assert_visible_bounds(&app, "id:prefs-detail-pane", 540.0, 480.0);
+
+    app.press("id:prefs-cat-engine").unwrap();
+    app.wait_for("托管控制台与网络恢复").unwrap();
+    app.wait_for("HarmonyOS 实况窗").unwrap();
+    app.press("id:desktop-prefs-close").unwrap();
+    app.wait_for_gone("id:desktop-prefs-window", GONE_TIMEOUT)
+        .unwrap();
+
+    // Engine status row also opens the in-window Preferences modal & Escape dismisses it.
+    app.press("id:desktop-engine-status-btn").unwrap();
+    app.wait_for("id:desktop-prefs-window").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("id:desktop-prefs-window", GONE_TIMEOUT)
+        .unwrap();
+
+    // Config Editor Basic tab prominently exposes `使用系统虚拟网卡 (TUN)` (`id:editor-enable-tun-toggle`).
+    app.press("role:button[编辑]").unwrap();
+    app.wait_for("id:desktop-editor-view").unwrap();
+    app.wait_for("id:editor-enable-tun-toggle").unwrap();
+    assert_visible_bounds(&app, "id:editor-enable-tun-toggle", 300.0, 28.0);
+}
+
+#[test]
+fn adaptive_tips_form_validation_session_reset_and_editor_missing_field_prompts() {
+    let _guard = IsolatedStateGuard::acquire();
+
+    // 1. Desktop (1360x840): Top-Right Tip (`Anchor::TopRight`) above open modal + session reset + editor validation.
+    let mut desktop = start_viewport(
+        1360.0,
+        840.0,
+        Os::MacOs,
+        None,
+        Idiom::Desktop,
+        ReservedRegions::NONE,
+    );
+    desktop.wait_for("id:shell-desktop").unwrap();
+
+    // Open `+ 新建`, submit empty `网络名称 *` -> crimson `form-field-error` + Top-Right Tip above dialog!
+    desktop.press("id:titlebar-new-btn").unwrap();
+    desktop.wait_for("id:modal-qc-name-input").unwrap();
+    desktop.press("id:modal-new-import-submit").unwrap();
+    desktop.wait_for("id:form-field-error").unwrap();
+    desktop.wait_for("id:top-tip-item").unwrap();
+    desktop.wait_for("请查看标红项：网络名称").unwrap();
+    let pc_tip = assert_visible_unclipped(&desktop, "id:top-tip-item", 200.0, 34.0);
+    assert!(
+        pc_tip.origin.y.0 < 120.0 && pc_tip.origin.x.0 + pc_tip.size.width.0 > 1280.0,
+        "Desktop Tip must anchor at Top-Right (<120pt top, >1280pt right edge), got {pc_tip:?}"
+    );
+
+    // Typing into `modal-qc-name-input` clears `form-field-error` immediately; Cancel resets form via `modal_session_gen`!
+    desktop
+        .type_text("id:modal-qc-name-input", "draft-mesh")
+        .unwrap();
+    desktop
+        .wait_for_gone("id:form-field-error", GONE_TIMEOUT)
+        .unwrap();
+    desktop
+        .press("id:adaptive-dialog-footer >> role:button[取消]")
+        .unwrap();
+    desktop
+        .wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
+        .unwrap();
+
+    desktop.press("id:titlebar-new-btn").unwrap();
+    desktop.wait_for("id:modal-qc-name-input").unwrap();
+    assert_eq!(
+        desktop
+            .screen()
+            .input_field_text("id:modal-qc-name-input")
+            .unwrap()
+            .unwrap_or_default(),
+        "",
+        "Cancelling modal must deterministically reset all draft inputs to empty"
+    );
+    desktop
+        .type_text("id:modal-qc-name-input", "submitted-mesh")
+        .unwrap();
+    desktop.press("id:modal-new-import-submit").unwrap();
+    desktop
+        .wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
+        .unwrap();
+    desktop.wait_for("submitted-mesh").unwrap();
+
+    // Reopen `+ 新建` after Submit -> also deterministically reset to empty!
+    desktop.press("id:titlebar-new-btn").unwrap();
+    desktop.wait_for("id:modal-qc-name-input").unwrap();
+    assert_eq!(
+        desktop
+            .screen()
+            .input_field_text("id:modal-qc-name-input")
+            .unwrap()
+            .unwrap_or_default(),
+        "",
+        "Submitting modal must deterministically reset all draft inputs for the next open"
+    );
+    desktop
+        .press("id:adaptive-dialog-footer >> role:button[取消]")
+        .unwrap();
+    desktop
+        .wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
+        .unwrap();
+
+    // Config Editor validation: disable DHCP with invalid static IPv4 -> `保存` highlights crimson field + Top-Right Tip!
+    desktop.press("role:button[编辑]").unwrap();
+    desktop.wait_for("id:desktop-editor-view").unwrap();
+    desktop
+        .type_text("id:editor-static-ipv4-input", "bad-cidr")
+        .unwrap_or(());
+    desktop
+        .press("text:DHCP 自动分配 IPv4 (dhcp)")
+        .unwrap();
+    desktop
+        .type_text("id:editor-static-ipv4-input", "not-an-ip")
+        .unwrap();
+    if desktop.screen().matches("id:top-tip-item").unwrap() {
+        desktop.press("id:top-tip-item >> nth=0").unwrap();
+    }
+    desktop.press("id:editor-save-btn").unwrap();
+    desktop.wait_for("id:form-field-error").unwrap();
+    desktop.wait_for("请查看标红项：静态虚拟 IPv4").unwrap();
+    let ed_tip = assert_visible_unclipped(&desktop, "id:top-tip-item >> nth=0", 200.0, 34.0);
+    assert!(
+        ed_tip.origin.y.0 >= 44.0
+            && ed_tip.origin.y.0 < 120.0
+            && ed_tip.origin.x.0 + ed_tip.size.width.0 > 1280.0,
+        "Editor Top-Right Tip must sit cleanly below 44pt editor header without covering `保存`, got {ed_tip:?}"
+    );
+    drop(desktop);
+
+    // 2. Phone (390x844): Top-Center Tip (`Anchor::TopCenter`) above open Bottom Sheet!
+    let mut phone = start_viewport(
+        390.0,
+        844.0,
+        Os::Android,
+        Some("harmonyos"),
+        Idiom::Phone,
+        ReservedRegions::NONE,
+    );
+    phone.wait_for("id:shell-phone").unwrap();
+    phone.press("id:phone-header-new-btn").unwrap();
+    phone.wait_for("id:modal-qc-name-input").unwrap();
+    phone.press("id:modal-new-import-submit").unwrap();
+    phone.wait_for("id:form-field-error").unwrap();
+    phone.wait_for("id:top-tip-item").unwrap();
+    let ph_tip = assert_visible_unclipped(&phone, "id:top-tip-item", 220.0, 34.0);
+    let ph_center_x = ph_tip.origin.x.0 + ph_tip.size.width.0 * 0.5;
+    assert!(
+        ph_tip.origin.y.0 < 120.0 && (ph_center_x - 195.0).abs() < 20.0,
+        "Phone Tip must anchor at Top-Center above open Bottom Sheet, got {ph_tip:?}"
+    );
+}
+
+#[test]
+fn master_switch_in_thumb_connecting_cancel_and_enriched_phone_home() {
+    let guard = IsolatedStateGuard::acquire();
+
+    // 1. Desktop (1360x840): MasterSwitch slides ON immediately during Connecting with
+    //    animated spinner inside the white circular thumb, zero external `[取消]` button,
+    //    and tapping MasterSwitch again mid-flight cancels cleanly back to Disconnected!
+    let mut desktop = start_viewport(
+        1360.0,
+        840.0,
+        Os::MacOs,
+        None,
+        Idiom::Desktop,
+        ReservedRegions::NONE,
+    );
+    desktop.wait_for("id:master-switch").unwrap();
+    desktop.wait_for("未连接 · 配置就绪").unwrap();
+
+    // Tap ON -> enters simulated Connecting window:
+    desktop.press("id:master-switch").unwrap();
+    desktop
+        .wait_for("id:master-switch >> id:loading-spinner")
+        .unwrap();
+    assert!(
+        !desktop.screen().matches("role:button[取消]").unwrap(),
+        "Hero header must NOT render an external `[取消]` button beside MasterSwitch"
+    );
+    let sw_rect = assert_visible_unclipped(&desktop, "id:master-switch", 40.0, 22.0);
+    let sp_rect = assert_visible_unclipped(
+        &desktop,
+        "id:master-switch >> id:loading-spinner",
+        10.0,
+        10.0,
+    );
+    assert!(
+        sp_rect.origin.x.0 >= sw_rect.origin.x.0
+            && sp_rect.origin.x.0 + sp_rect.size.width.0
+                <= sw_rect.origin.x.0 + sw_rect.size.width.0 + 1.0
+            && sp_rect.origin.y.0 >= sw_rect.origin.y.0
+            && sp_rect.origin.y.0 + sp_rect.size.height.0
+                <= sw_rect.origin.y.0 + sw_rect.size.height.0 + 1.0,
+        "Connecting spinner {sp_rect:?} must sit strictly inside MasterSwitch {sw_rect:?} thumb"
+    );
+    // Switch immediately flips to checked=True (visual ON position + Grass-Green track)
+    // and remains enabled (!disabled) so tapping cancels immediately!
+    let sw_a11y_connecting = desktop
+        .screen()
+        .accessibility(Some("id:master-switch"))
+        .unwrap()
+        .expect("id:master-switch accessibility node");
+    assert_eq!(
+        sw_a11y_connecting.checked,
+        Some(nsh_core::Checked::True),
+        "MasterSwitch must immediately enter checked=True (ON position) during Connecting"
+    );
+    assert!(
+        !sw_a11y_connecting.disabled,
+        "MasterSwitch must NOT be disabled during Connecting so tapping cancels mid-flight"
+    );
+
+    // Tap MasterSwitch a second time while still Connecting -> immediately cancels back to Disconnected!
+    desktop.press("id:master-switch").unwrap();
+    desktop
+        .wait_for_gone("id:master-switch >> id:loading-spinner", GONE_TIMEOUT)
+        .unwrap();
+    desktop.wait_for("未连接 · 配置就绪").unwrap();
+    desktop.wait_for("id:idle-ready-summary").unwrap();
+    let sw_a11y_cancelled = desktop
+        .screen()
+        .accessibility(Some("id:master-switch"))
+        .unwrap()
+        .expect("id:master-switch accessibility node after cancel");
+    assert_eq!(
+        sw_a11y_cancelled.checked,
+        Some(nsh_core::Checked::False),
+        "MasterSwitch must return cleanly to checked=False after tap-to-cancel"
+    );
+    drop(desktop);
+    drop(guard);
+
+    // 2. Narrow Phone (360x780): Enriched Mobile Home in BOTH Disconnected & Connected states
+    //    with zero horizontal overflow!
+    let _guard = IsolatedStateGuard::acquire();
+    let mut phone = start_viewport(
+        360.0,
+        780.0,
+        Os::Android,
+        Some("harmonyos"),
+        Idiom::Phone,
+        ReservedRegions::NONE,
+    );
+    phone.wait_for("id:shell-phone").unwrap();
+    phone.wait_for("id:phone-home-quick-actions").unwrap();
+    phone.wait_for("快捷操作").unwrap();
+    phone.wait_for("分享组网配置").unwrap();
+    phone.wait_for("编辑网络配置").unwrap();
+    phone.wait_for("网络连通性检测").unwrap();
+    phone.wait_for("id:phone-hero-share-btn").unwrap();
+    phone.wait_for("id:phone-hero-edit-btn").unwrap();
+    phone.wait_for("id:phone-hero-more-btn").unwrap();
+
+    // Verify zero horizontal overflow on 360pt narrow Phone while Disconnected:
+    for n in phone.screen().layout_nodes() {
+        if !n.hidden && n.bounds.size.width.0 > 0.0 && n.bounds.size.height.0 > 0.0 {
+            assert!(
+                n.bounds.origin.x.0 + n.bounds.size.width.0 <= 360.5,
+                "Disconnected 360pt Phone node {:?} overflowed viewport width: {:?}",
+                n.test_id,
+                n.bounds
+            );
+        }
+    }
+
+    // Quick-action row `分享组网配置` opens Share bottom sheet cleanly:
+    phone.press("id:phone-quick-share").unwrap();
+    phone.wait_for("id:adaptive-dialog-surface").unwrap();
+    phone.press("label:Close").unwrap();
+    phone
+        .wait_for_gone("id:adaptive-dialog-surface", GONE_TIMEOUT)
+        .unwrap();
+
+    // Connect on Phone -> Tap-to-cancel check first, then full Connect to verify Live Sparkline,
+    // Capability Chips, Cumulative Traffic, and `在线节点` Live Peers Preview!
+    phone.press("id:master-switch").unwrap();
+    phone
+        .wait_for("id:master-switch >> id:loading-spinner")
+        .unwrap();
+    assert!(
+        !phone.screen().matches("role:button[取消]").unwrap(),
+        "Phone Hero must NOT render external `[取消]` button beside MasterSwitch"
+    );
+    phone.press("id:master-switch").unwrap();
+    phone
+        .wait_for_gone("id:master-switch >> id:loading-spinner", GONE_TIMEOUT)
+        .unwrap();
+
+    // Now connect to completion:
+    phone.press("id:master-switch").unwrap();
+    phone.wait_for("id:phone-hero-sparkline").unwrap();
+    phone.wait_for("id:phone-home-live-peers").unwrap();
+    phone.wait_for("在线节点").unwrap();
+    phone.wait_for("全部 (5) ›").unwrap();
+    phone.wait_for("TUN · MTU 1360").unwrap();
+    let screen_texts = phone.screen().texts();
+    assert!(
+        screen_texts.iter().any(|t| t.starts_with("累计 ↓ ")),
+        "Phone Hero RX tile must show cumulative session download (`累计 ↓ ...`), got {screen_texts:?}"
+    );
+    assert!(
+        screen_texts.iter().any(|t| t.starts_with("累计 ↑ ")),
+        "Phone Hero TX tile must show cumulative session upload (`累计 ↑ ...`), got {screen_texts:?}"
+    );
+
+    let spark_rect = assert_visible_unclipped(&phone, "id:phone-hero-sparkline", 240.0, 68.0);
+    assert!(
+        spark_rect.size.height.0 >= 68.0 && spark_rect.origin.x.0 + spark_rect.size.width.0 <= 360.0,
+        "Phone Hero embedded live sparkline must fit inside 360pt with >= 68pt height, got {spark_rect:?}"
+    );
+
+    // Verify all Hero controls above the fold are visible & unclipped, and scrollable sections
+    // (`id:phone-home-live-peers`) have full non-zero bounds strictly within 360pt width:
+    for tid in [
+        "id:phone-hero-share-btn",
+        "id:phone-hero-edit-btn",
+        "id:phone-hero-more-btn",
+    ] {
+        let b = assert_visible_unclipped(&phone, tid, 24.0, 24.0);
+        assert!(
+            b.origin.x.0 >= 0.0 && b.origin.x.0 + b.size.width.0 <= 360.5,
+            "Connected 360pt Phone `{tid}` overflowed viewport width: {b:?}"
+        );
+    }
+    let live_peers_b = assert_visible_bounds(&phone, "id:phone-home-live-peers", 320.0, 200.0);
+    assert!(
+        live_peers_b.origin.x.0 >= 0.0
+            && live_peers_b.origin.x.0 + live_peers_b.size.width.0 <= 360.5,
+        "Connected 360pt Phone `id:phone-home-live-peers` overflowed viewport width: {live_peers_b:?}"
+    );
+    let peers_all_b = assert_visible_bounds(&phone, "id:phone-home-peers-all-btn", 48.0, 22.0);
+    assert!(
+        peers_all_b.origin.x.0 >= 0.0 && peers_all_b.origin.x.0 + peers_all_b.size.width.0 <= 360.5,
+        "Connected 360pt Phone `id:phone-home-peers-all-btn` overflowed viewport width: {peers_all_b:?}"
+    );
+
+    // Tapping a live peer row inside Phone Home `在线节点` pushes PeerDetail directly:
+    phone.press("id:phone-home-live-peers >> text:nas-home").unwrap();
+    phone.wait_for("id:phone-page-peer-detail").unwrap();
+    phone.press("id:phone-back-btn").unwrap();
+    phone.wait_for("id:phone-home-live-peers").unwrap();
+}
+
+#[test]
+fn windows_and_linux_desktop_parity_shortcuts_editor_and_preferences() {
+    for desktop_os in [Os::Windows, Os::Linux] {
+        let _guard = IsolatedStateGuard::acquire();
+        let mut app = start_viewport(
+            1360.0,
+            840.0,
+            desktop_os,
+            None,
+            Idiom::Desktop,
+            ReservedRegions::NONE,
+        );
+        app.wait_for("id:shell-desktop").unwrap();
+        app.wait_for("id:titlebar-new-btn").unwrap();
+        app.wait_for("Ctrl+K").unwrap();
+        app.wait_for("Ctrl+,").unwrap();
+
+        // 1. Main drag bar `+ 新建` and Config Editor `保存` mount with clean non-zero bounds
+        //    and Top-Right validation Tip sits cleanly below the 44pt editor bar (`y >= 50pt`):
+        assert_visible_unclipped(&app, "id:titlebar-new-btn", 48.0, 24.0);
+        app.press("role:button[编辑]").unwrap();
+        app.wait_for("id:editor-save-btn").unwrap();
+        assert_visible_unclipped(&app, "id:editor-save-btn", 54.0, 28.0);
+
+        // `工作区核心组网` uses static IPv4 (`dhcp = false`), so entering an invalid CIDR
+        // triggers crimson field highlight + Top-Right validation Tip sitting below 44pt bar:
+        app.type_text("id:editor-static-ipv4-input", "invalid-ip")
+            .unwrap();
+        if app.screen().matches("id:top-tip-item").unwrap() {
+            app.press("id:top-tip-item >> nth=0").unwrap();
+        }
+        app.press("id:editor-save-btn").unwrap();
+        app.wait_for("id:form-field-error").unwrap();
+        app.wait_for("id:top-tip-item").unwrap();
+        let tip_rect = assert_visible_unclipped(&app, "id:top-tip-item >> nth=0", 200.0, 34.0);
+        assert!(
+            tip_rect.origin.y.0 >= 50.0,
+            "{desktop_os:?} Top-Right Tip {tip_rect:?} must sit below 44pt window header"
+        );
+        app.press("role:button[取消]").unwrap();
+        if app.screen().matches("id:adaptive-dialog-surface").unwrap() {
+            app.press("role:button[放弃修改]").unwrap();
+        }
+        app.wait_for("id:titlebar-new-btn").unwrap();
+
+        // 2. Dedicated `760x560pt` Preferences child window opens via `Ctrl+,` and closes via OS window close:
+        app.press_key("mod+,").unwrap();
+        app.wait_for("id:desktop-prefs-window").unwrap();
+        assert!(app.window_state("settings").unwrap().is_some());
+        app.press_window_close("settings").unwrap();
+        app.wait_for_gone("id:desktop-prefs-window", GONE_TIMEOUT)
+            .unwrap();
+    }
 }

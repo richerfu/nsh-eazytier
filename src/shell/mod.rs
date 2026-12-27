@@ -6,4 +6,4 @@ pub mod device;
 pub mod pad;
 pub mod phone;
 
-pub use device::device_shell;
+pub use device::{device_shell, store_toast_overlay};
