@@ -150,6 +150,8 @@ interface HostTextReply {
 
 interface HostAppsReply {
   apps: InstalledAppInfo[];
+  restricted: boolean;
+  reason?: string;
 }
 
 interface HostAntiPeepEvent {
@@ -408,7 +410,11 @@ export class EasyTierHostProvider {
     this.surface.handle('easytier.listInstalledApps', (_data: string | number | boolean | object | null, reply: NshHostReply): void => {
       this.listInstalledApps()
         .then((apps: InstalledAppInfo[]): void => {
-          const res: HostAppsReply = { apps };
+          const res: HostAppsReply = {
+            apps,
+            restricted: true,
+            reason: 'harmonyos_sandbox',
+          };
           reply.resolve(res);
         })
         .catch((err: Error): void => reply.reject(describeError(err)));

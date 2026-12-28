@@ -501,6 +501,24 @@ object EasyTierAndroidHostBridge {
         registerHandler("easytier.qrScan") { _ ->
             launchQrScanner?.invoke()
         }
+
+        registerHandler("easytier.listInstalledApps") { _ ->
+            val apps = runCatching { queryInstalledApps(context) }.getOrElse { err ->
+                Log.w(TAG, "queryInstalledApps restricted or failed", err)
+                emptyList()
+            }
+            val arr = JSONArray()
+            for ((pkg, label) in apps) {
+                arr.put(JSONObject().put("bundleName", pkg).put("label", label))
+            }
+            val reply = JSONObject()
+                .put("apps", arr)
+                .put("restricted", apps.isEmpty())
+            if (apps.isEmpty()) {
+                reply.put("reason", "android_package_visibility")
+            }
+            emitEvent("easytier.installedAppsResult", reply)
+        }
     }
 
     fun emitVpnReady(

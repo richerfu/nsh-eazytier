@@ -189,12 +189,10 @@ impl PlatformBridge for AndroidBridge {
     }
 
     fn list_installed_apps(&self) -> Vec<(String, String)> {
-        vec![
-            ("com.android.chrome".into(), "Chrome".into()),
-            ("com.tencent.mm".into(), "WeChat".into()),
-            ("com.termux".into(), "Termux".into()),
-            ("org.mozilla.firefox".into(), "Firefox".into()),
-        ]
+        // Installed apps are queried dynamically from `EasyTierAndroidHostBridge` via
+        // `easytier.listInstalledApps`; never return hardcoded placeholder packages when
+        // Android package visibility restricts enumeration.
+        Vec::new()
     }
 
     fn request_qr_scan(&self) -> Result<(), String> {
