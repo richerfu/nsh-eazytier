@@ -3,13 +3,25 @@ set -euo pipefail
 
 STAGE_DIR="${1:-/tmp/eazytier-ohos-device}"
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-SDK_ROOT="${DEVECO_SDK_HOME:-/Applications/DevEco-Studio.app/Contents/sdk}/default/openharmony"
-CLANG="${SDK_ROOT}/native/llvm/bin/clang"
-SYSROOT="${SDK_ROOT}/native/sysroot"
-OHPM="/Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm"
+if [[ -n "${OHOS_NDK_HOME:-}" ]]; then
+  if [[ -d "${OHOS_NDK_HOME}/llvm/bin" && -d "${OHOS_NDK_HOME}/sysroot" ]]; then
+    NATIVE_ROOT="${OHOS_NDK_HOME}"
+  else
+    NATIVE_ROOT="${OHOS_NDK_HOME}/native"
+  fi
+else
+  NATIVE_ROOT="${DEVECO_SDK_HOME:-/Applications/DevEco-Studio.app/Contents/sdk}/default/openharmony/native"
+fi
+CLANG="${NATIVE_ROOT}/llvm/bin/clang"
+SYSROOT="${NATIVE_ROOT}/sysroot"
 
 if [[ ! -d "${STAGE_DIR}/entry" ]]; then
   echo "ERROR: ${STAGE_DIR}/entry does not exist. Run 'nsh package . --target harmonyos --debug -o ${STAGE_DIR}' first." >&2
+  exit 1
+fi
+
+if [[ ! -x "${CLANG}" || ! -d "${SYSROOT}" ]]; then
+  echo "ERROR: OpenHarmony NDK clang/sysroot not found under ${NATIVE_ROOT} (set OHOS_NDK_HOME or DEVECO_SDK_HOME)." >&2
   exit 1
 fi
 
@@ -114,8 +126,33 @@ if "attachEasyTierHostBridge" not in idx:
         1,
     )
     index_path.write_text(idx, encoding="utf-8")
+
+final_idx = index_path.read_text(encoding="utf-8")
+assert "attachEasyTierHostBridge" in final_idx and "detachEasyTier" in final_idx, (
+    f"Failed to wire attachEasyTierHostBridge into {index_path}"
+)
 PY
 
-echo "==> 4. Installing OHPM dependencies in ${STAGE_DIR}..."
-(cd "${STAGE_DIR}/entry" && "${OHPM}" install)
+if [[ "${SKIP_OHPM:-0}" == "1" ]]; then
+  echo "==> 4. Skipping OHPM install (SKIP_OHPM=1)"
+elif [[ -n "${OHPM:-}" ]]; then
+  echo "==> 4. Installing OHPM dependencies in ${STAGE_DIR} via ${OHPM}..."
+  if [[ "$(basename "${OHPM}")" == "ohpm-rs" ]]; then
+    (cd "${STAGE_DIR}" && "${OHPM}" install --all)
+  else
+    (cd "${STAGE_DIR}/entry" && "${OHPM}" install)
+  fi
+elif command -v ohpm > /dev/null 2>&1; then
+  echo "==> 4. Installing OHPM dependencies in ${STAGE_DIR} via ohpm..."
+  (cd "${STAGE_DIR}/entry" && ohpm install)
+elif [[ -x "/Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm" ]]; then
+  echo "==> 4. Installing OHPM dependencies in ${STAGE_DIR} via DevEco ohpm..."
+  (cd "${STAGE_DIR}/entry" && "/Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm" install)
+elif command -v ohpm-rs > /dev/null 2>&1; then
+  echo "==> 4. Installing OHPM dependencies in ${STAGE_DIR} via ohpm-rs..."
+  (cd "${STAGE_DIR}" && ohpm-rs install --all)
+else
+  echo "ERROR: Neither ohpm nor ohpm-rs found; install one, set OHPM, or pass SKIP_OHPM=1." >&2
+  exit 1
+fi
 echo "==> Stage wiring complete: ${STAGE_DIR}"
