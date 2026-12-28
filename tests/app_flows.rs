@@ -34,7 +34,7 @@ use std::time::Duration;
 use easytier_gui::platform::{InstalledAppEntry, InstalledAppsState};
 use easytier_gui::state::AppStore;
 use easytier_gui_core::{LogLevel, ProfileStorage};
-use nsh_core::geometry::{Bounds, Point, Points, Size};
+use nsh_core::geometry::{Bounds, Edges, Point, Points, Size};
 use nsh_core::platform::{Idiom, Os, ReservedRegion, ReservedRegionKind, ReservedRegions};
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Environment, Root};
@@ -906,10 +906,10 @@ fn phone_harmonyos_borderless_home_pushed_chart_and_navstack() {
     app.wait_for("配置备份与恢复").unwrap();
     app.press("text:导出全量备份 (JSON)").unwrap();
     app.wait_for("id:top-tip-item").unwrap();
-    let tip_bounds = assert_visible_unclipped(&app, "id:top-tip-item", 200.0, 34.0);
+    let tip_bounds = assert_visible_unclipped(&app, "id:top-tip-item", 120.0, 36.0);
     assert!(
-        tip_bounds.origin.y.0 < 120.0,
-        "Top Tip (`顶部 tips`) must anchor near the top of the screen (< 120pt), got {tip_bounds:?}"
+        tip_bounds.origin.y.0 < 120.0 && tip_bounds.size.width.0 < 240.0,
+        "Top Tip (`顶部 tips`) must render as a compact top capsule (< 120pt top, < 240pt wide), got {tip_bounds:?}"
     );
     app.press("id:top-tip-item").unwrap();
     app.wait_for_gone("id:top-tip-item", GONE_TIMEOUT).unwrap();
@@ -1246,7 +1246,7 @@ fn verify_new_import_official_4_tabs_bounds(app: &mut Headless, min_dialog_w: f3
     app.wait_for("id:form-field-error").unwrap();
     app.wait_for("id:top-tip-item").unwrap();
     assert_visible_unclipped(app, "id:form-field-error", 60.0, 12.0);
-    assert_visible_unclipped(app, "id:top-tip-item", 180.0, 34.0);
+    assert_visible_unclipped(app, "id:top-tip-item", 120.0, 36.0);
     app.press("id:top-tip-item").unwrap();
     app.wait_for_gone("id:top-tip-item", GONE_TIMEOUT).unwrap();
 
@@ -1793,11 +1793,13 @@ fn adaptive_tips_form_validation_session_reset_and_editor_missing_field_prompts(
     desktop.wait_for("id:form-field-error").unwrap();
     desktop.wait_for("id:top-tip-item").unwrap();
     desktop.wait_for("请查看标红项：网络名称").unwrap();
-    let pc_tip = assert_visible_unclipped(&desktop, "id:top-tip-item", 200.0, 34.0);
+    let pc_tip = assert_visible_unclipped(&desktop, "id:top-tip-item", 140.0, 36.0);
     assert!(
-        pc_tip.origin.y.0 < 120.0 && pc_tip.origin.x.0 + pc_tip.size.width.0 > 1280.0,
-        "Desktop Tip must anchor at Top-Right (<120pt top, >1280pt right edge), got {pc_tip:?}"
+        pc_tip.origin.y.0 < 80.0 && pc_tip.origin.x.0 + pc_tip.size.width.0 > 1280.0,
+        "Desktop Modal Tip must anchor crisply at Top-Right (<80pt top, >1280pt right edge), got {pc_tip:?}"
     );
+    // Desktop tips expose a compact `×` dismiss button (`id:top-tip-close`) alongside tap/swipe
+    assert_visible_unclipped(&desktop, "id:top-tip-close", 18.0, 18.0);
 
     // Typing into `modal-qc-name-input` clears `form-field-error` immediately; Cancel resets form via `modal_session_gen`!
     desktop
@@ -1870,13 +1872,17 @@ fn adaptive_tips_form_validation_session_reset_and_editor_missing_field_prompts(
     desktop.press("id:editor-save-btn").unwrap();
     desktop.wait_for("id:form-field-error").unwrap();
     desktop.wait_for("请查看标红项：静态虚拟 IPv4").unwrap();
-    let ed_tip = assert_visible_unclipped(&desktop, "id:top-tip-item >> nth=0", 200.0, 34.0);
+    let ed_tip = assert_visible_unclipped(&desktop, "id:top-tip-item >> nth=0", 140.0, 36.0);
     assert!(
-        ed_tip.origin.y.0 >= 44.0
-            && ed_tip.origin.y.0 < 120.0
+        ed_tip.origin.y.0 >= 50.0
+            && ed_tip.origin.y.0 < 72.0
             && ed_tip.origin.x.0 + ed_tip.size.width.0 > 1280.0,
-        "Editor Top-Right Tip must sit cleanly below 44pt editor header without covering `保存`, got {ed_tip:?}"
+        "Editor Top-Right Tip must sit crisply below 44pt editor header (50..72pt) without covering `保存`, got {ed_tip:?}"
     );
+    desktop.press("id:top-tip-close >> nth=0").unwrap();
+    desktop
+        .wait_for_gone("id:top-tip-item", GONE_TIMEOUT)
+        .unwrap();
     drop(desktop);
 
     // 2. Phone (390x844): Top-Center Tip (`Anchor::TopCenter`) above open Bottom Sheet!
@@ -1894,12 +1900,16 @@ fn adaptive_tips_form_validation_session_reset_and_editor_missing_field_prompts(
     phone.press("id:modal-new-import-submit").unwrap();
     phone.wait_for("id:form-field-error").unwrap();
     phone.wait_for("id:top-tip-item").unwrap();
-    let ph_tip = assert_visible_unclipped(&phone, "id:top-tip-item", 220.0, 34.0);
+    let ph_tip = assert_visible_unclipped(&phone, "id:top-tip-item", 120.0, 36.0);
     let ph_center_x = ph_tip.origin.x.0 + ph_tip.size.width.0 * 0.5;
     assert!(
-        ph_tip.origin.y.0 < 120.0 && (ph_center_x - 195.0).abs() < 20.0,
-        "Phone Tip must anchor at Top-Center above open Bottom Sheet, got {ph_tip:?}"
+        ph_tip.origin.y.0 < 64.0
+            && (ph_center_x - 195.0).abs() < 20.0
+            && ph_tip.size.width.0 < 280.0,
+        "Phone Tip must anchor as a compact Top-Center capsule above open Bottom Sheet, got {ph_tip:?}"
     );
+    // Mobile Warn/Error tips expose `×` dismiss button (`id:top-tip-close`) cleanly
+    assert_visible_unclipped(&phone, "id:top-tip-close", 18.0, 18.0);
 }
 
 #[test]
@@ -2127,10 +2137,10 @@ fn windows_and_linux_desktop_parity_shortcuts_editor_and_preferences() {
         app.press("id:editor-save-btn").unwrap();
         app.wait_for("id:form-field-error").unwrap();
         app.wait_for("id:top-tip-item").unwrap();
-        let tip_rect = assert_visible_unclipped(&app, "id:top-tip-item >> nth=0", 200.0, 34.0);
+        let tip_rect = assert_visible_unclipped(&app, "id:top-tip-item >> nth=0", 140.0, 36.0);
         assert!(
-            tip_rect.origin.y.0 >= 50.0,
-            "{desktop_os:?} Top-Right Tip {tip_rect:?} must sit below 44pt window header"
+            tip_rect.origin.y.0 >= 50.0 && tip_rect.origin.y.0 < 72.0,
+            "{desktop_os:?} Top-Right Tip {tip_rect:?} must sit crisply below 44pt window header (50..72pt)"
         );
         app.press("role:button[取消]").unwrap();
         if app.screen().matches("id:adaptive-dialog-surface").unwrap() {
@@ -2326,6 +2336,137 @@ fn mobile_and_harmonyos_hide_and_disable_app_updates() {
         );
         app.press_key("escape").unwrap();
     }
+}
+
+#[test]
+fn mobile_and_pad_tips_anchor_near_top_safe_area_across_routes() {
+    let _guard = IsolatedStateGuard::acquire();
+
+    // Simulate a real HarmonyOS / iOS / Android Phone with a 48pt status-bar safe area:
+    for (phone_os, platform_name) in [
+        (Os::Android, Some("harmonyos")),
+        (Os::Ios, None),
+        (Os::Android, None),
+    ] {
+        let viewport = Size::new(Points(390.0), Points(844.0));
+        let root = Root::of::<easytier_gui::App>()
+            .tokens(easytier_gui::app_tokens())
+            .app_id("com.eazytier.eazytier.test");
+        let env = Environment {
+            window: viewport,
+            os: phone_os,
+            platform: platform_name,
+            idiom: Idiom::Phone,
+            safe_area: Edges {
+                top: Points(48.0),
+                bottom: Points(28.0),
+                left: Points(0.0),
+                right: Points(0.0),
+            },
+            ..Environment::default()
+        };
+        let mut config = EngineConfig::new(root);
+        config.viewport = viewport;
+        config.environment = env;
+        let mut phone = Headless::start(config).unwrap();
+        phone.wait_for("id:shell-phone").unwrap();
+
+        // 1. Pushed sub-page (`设置 -> 隐私与数据备份`): Tip must sit snugly at safe_area.top + 8pt (~56pt),
+        //    NOT pushed down by an extra +52pt (~100pt)!
+        phone.press("id:phone-tab-settings").unwrap();
+        phone.wait_for("id:phone-settings-row-privacy").unwrap();
+        phone.press("id:phone-settings-row-privacy").unwrap();
+        phone.wait_for("id:phone-page-settings-privacy").unwrap();
+        phone.press("text:导出全量备份 (JSON)").unwrap();
+        phone.wait_for("id:top-tip-item").unwrap();
+        let sub_tip = assert_visible_unclipped(&phone, "id:top-tip-item", 120.0, 36.0);
+        let sub_center_x = sub_tip.origin.x.0 + sub_tip.size.width.0 * 0.5;
+        assert!(
+            sub_tip.origin.y.0 >= 48.0 && sub_tip.origin.y.0 <= 64.0,
+            "{phone_os:?} ({platform_name:?}) pushed-page Tip must sit right below 48pt safe area (<=64pt), got {sub_tip:?}"
+        );
+        assert!(
+            (sub_center_x - 195.0).abs() < 20.0 && sub_tip.size.width.0 < 240.0,
+            "{phone_os:?} short Success Tip must be a compact Top-Center capsule (<240pt wide), got {sub_tip:?}"
+        );
+        // Short mobile Success tips stay ultra-sleek (no cluttered `×` button); tap/swipe dismisses cleanly
+        assert!(
+            !phone.screen().matches("id:top-tip-close").unwrap(),
+            "Short mobile Success capsule should stay sleek without an extra close button"
+        );
+        // Pushed-page `‹` Back button must stay uncovered and tappable even while the Top Tip is visible!
+        phone.press("id:phone-back-btn").unwrap();
+        phone.wait_for("id:phone-tab-bar").unwrap();
+        if phone.screen().matches("id:top-tip-item").unwrap() {
+            phone.press("id:top-tip-item").unwrap();
+            phone
+                .wait_for_gone("id:top-tip-item", GONE_TIMEOUT)
+                .unwrap();
+        }
+
+        // 2. Open Bottom Sheet (`+ 新建` empty submit): Warn tip sits at the exact same snug top band
+        //    and exposes `id:top-tip-close` for quick dismissal!
+        phone.press("id:phone-tab-networks").unwrap();
+        phone.press("id:phone-header-new-btn").unwrap();
+        phone.wait_for("id:modal-qc-name-input").unwrap();
+        phone.press("id:modal-new-import-submit").unwrap();
+        phone.wait_for("id:top-tip-item").unwrap();
+        let sheet_tip = assert_visible_unclipped(&phone, "id:top-tip-item", 120.0, 36.0);
+        assert!(
+            sheet_tip.origin.y.0 >= 48.0 && sheet_tip.origin.y.0 <= 64.0,
+            "{phone_os:?} ({platform_name:?}) sheet Tip must sit right below 48pt safe area (<=64pt), got {sheet_tip:?}"
+        );
+        assert_visible_unclipped(&phone, "id:top-tip-close", 18.0, 18.0);
+        phone.press("id:top-tip-close").unwrap();
+        phone
+            .wait_for_gone("id:top-tip-item", GONE_TIMEOUT)
+            .unwrap();
+    }
+
+    // 3. Pad Portrait (`768x1024`, 28pt status bar): Top-Center capsule sits cleanly near top (<=50pt),
+    //    horizontally centered, and leaves right-side `pad-new-btn` completely uncovered & clickable!
+    let pad_vp = Size::new(Points(768.0), Points(1024.0));
+    let pad_root = Root::of::<easytier_gui::App>()
+        .tokens(easytier_gui::app_tokens())
+        .app_id("com.eazytier.eazytier.test");
+    let pad_env = Environment {
+        window: pad_vp,
+        os: Os::Android,
+        platform: Some("harmonyos"),
+        idiom: Idiom::Pad,
+        safe_area: Edges {
+            top: Points(28.0),
+            bottom: Points(20.0),
+            left: Points(0.0),
+            right: Points(0.0),
+        },
+        ..Environment::default()
+    };
+    let mut pad_cfg = EngineConfig::new(pad_root);
+    pad_cfg.viewport = pad_vp;
+    pad_cfg.environment = pad_env;
+    let mut pad = Headless::start(pad_cfg).unwrap();
+    pad.wait_for("id:shell-pad-portrait").unwrap();
+    pad.press("id:pad-nav-settings").unwrap();
+    pad.wait_for("id:pad-settings-category-tabs").unwrap();
+    pad.press("id:pad-settings-category-tabs >> text:隐私与备份")
+        .unwrap();
+    pad.wait_for("text:导出 JSON").unwrap();
+    pad.press("text:导出 JSON").unwrap();
+    pad.wait_for("id:top-tip-item").unwrap();
+    let pad_tip = assert_visible_unclipped(&pad, "id:top-tip-item", 120.0, 36.0);
+    let pad_center_x = pad_tip.origin.x.0 + pad_tip.size.width.0 * 0.5;
+    assert!(
+        pad_tip.origin.y.0 >= 28.0 && pad_tip.origin.y.0 <= 50.0,
+        "Pad Top-Center Tip must sit cleanly near top safe area (<=50pt), got {pad_tip:?}"
+    );
+    assert!(
+        (pad_center_x - 384.0).abs() < 30.0 && pad_tip.size.width.0 < 260.0,
+        "Pad Tip must be centered and compact without colliding with top-right `+ 新建`, got {pad_tip:?}"
+    );
+    // `pad-new-btn` on the top-right stays 100% uncovered & clickable while the Top-Center tip is shown!
+    pad.press("id:pad-new-btn").unwrap();
+    pad.wait_for("id:modal-qc-name-input").unwrap();
 }
 
 #[test]

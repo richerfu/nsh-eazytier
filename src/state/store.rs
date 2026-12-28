@@ -20,6 +20,7 @@ use easytier_gui_core::{
     detect_local_subnets, generate_toml, generate_x25519_keypair, merge_toml, parse_toml,
     probe_dns, probe_http, probe_stun_udp, probe_tcp, smart_import_text,
 };
+use nsh_base::ToastTransitionStatus;
 use nsh_core::prelude::*;
 use uuid::Uuid;
 
@@ -293,6 +294,7 @@ pub struct ToastItem {
     pub key: String,
     pub kind: ToastKind,
     pub message: String,
+    pub status: ToastTransitionStatus,
 }
 
 // ============================================================================
@@ -421,6 +423,7 @@ pub struct AppStore {
     pub hero_menu_open: Signal<bool>,
     pub accent_citrus: Signal<bool>,
     pub toasts: Signal<Vec<ToastItem>>,
+    pub toast_paused: Signal<bool>,
 
     // Desktop-only App Updates (`Windows` / `Linux` / `macOS`)
     #[cfg(all(
@@ -712,6 +715,7 @@ impl AppStore {
             // v3 default: NSH Grass-Green (`#c6ef6a` / `#c4ec6a`)
             accent_citrus: signal(true),
             toasts: signal(Vec::new()),
+            toast_paused: signal(false),
             #[cfg(all(
                 feature = "update",
                 any(
@@ -4846,8 +4850,12 @@ impl AppStore {
         });
     }
 
-    /// Shows a deduplicated NSH Toast (max 2 simultaneous items; same `key` refreshes in place).
+    /// Shows a deduplicated NSH Toast (max 2 active simultaneous items; same `key` refreshes in
+    /// place and moves to the newest slot; supports smooth `Starting -> Present -> Ending`
+    /// lifecycle and pauses auto-dismiss while the user hovers or touches the stack).
     pub fn show_toast(&self, key: impl Into<String>, kind: ToastKind, message: impl Into<String>) {
+        const TOAST_ENTER_MS: u64 = 180;
+
         let key = key.into();
         let message = message.into();
         let svc = self.svc();
@@ -4857,44 +4865,90 @@ impl AppStore {
             *guard += 1;
             id
         };
+        let instant_motion = try_os().is_none() || reduce_motion();
+        let mut overflow_ids = Vec::new();
 
         self.toasts.update(|list| {
-            if let Some(existing) = list.iter_mut().find(|t| t.key == key) {
-                existing.id = id;
-                existing.kind = kind;
-                existing.message = message;
-            } else {
-                list.push(ToastItem {
-                    id,
-                    key,
-                    kind,
-                    message,
-                });
-                while list.len() > 2 {
-                    list.remove(0);
-                }
-            }
+            overflow_ids = upsert_toast_item(list, id, key, kind, message, instant_motion);
         });
 
-        let duration_ms = match kind {
-            ToastKind::Success | ToastKind::Info => 2500,
-            ToastKind::Warn => 4000,
-            ToastKind::Error => 6000,
+        for old_id in overflow_ids {
+            self.dismiss_toast(old_id);
+        }
+
+        let duration_ms: u64 = match kind {
+            ToastKind::Success | ToastKind::Info => 2600,
+            ToastKind::Warn => 4200,
+            ToastKind::Error => 5600,
         };
 
         if try_os().is_some() {
             let store = *self;
             self.spawn_app(async move {
-                timer(Duration::from_millis(duration_ms)).await;
-                store.toasts.update(|list| {
-                    list.retain(|t| t.id != id);
-                });
+                if !instant_motion {
+                    timer(Duration::from_millis(TOAST_ENTER_MS)).await;
+                    let still_alive = store.toasts.with_untracked(|list| {
+                        list.iter()
+                            .any(|t| t.id == id && t.status != ToastTransitionStatus::Ending)
+                    });
+                    if !still_alive {
+                        return;
+                    }
+                    store.toasts.update(|list| {
+                        if let Some(item) = list.iter_mut().find(|t| t.id == id)
+                            && item.status == ToastTransitionStatus::Starting
+                        {
+                            item.status = ToastTransitionStatus::Present;
+                        }
+                    });
+                }
+
+                let mut remaining_ms = duration_ms;
+                while remaining_ms > 0 {
+                    let step = remaining_ms.min(100);
+                    timer(Duration::from_millis(step)).await;
+                    let still_active = store.toasts.with_untracked(|list| {
+                        list.iter()
+                            .any(|t| t.id == id && t.status != ToastTransitionStatus::Ending)
+                    });
+                    if !still_active {
+                        return;
+                    }
+                    if !store.toast_paused.get_untracked() {
+                        remaining_ms = remaining_ms.saturating_sub(step);
+                    }
+                }
+
+                store.dismiss_toast(id);
             });
         }
     }
 
     pub fn dismiss_toast(&self, id: u64) {
-        self.toasts.update(|list| list.retain(|t| t.id != id));
+        const TOAST_EXIT_MS: u64 = 160;
+
+        if try_os().is_none() || reduce_motion() {
+            self.toasts.update(|list| list.retain(|t| t.id != id));
+            return;
+        }
+
+        let mut started_exit = false;
+        self.toasts.update(|list| {
+            if let Some(item) = list.iter_mut().find(|t| t.id == id)
+                && item.status != ToastTransitionStatus::Ending
+            {
+                item.status = ToastTransitionStatus::Ending;
+                started_exit = true;
+            }
+        });
+
+        if started_exit {
+            let store = *self;
+            self.spawn_app(async move {
+                timer(Duration::from_millis(TOAST_EXIT_MS)).await;
+                store.toasts.update(|list| list.retain(|t| t.id != id));
+            });
+        }
     }
 
     fn persist_state(&self) {
@@ -4935,6 +4989,63 @@ impl Default for AppStore {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Deduplicates by `key` (moving refreshed items to the newest slot), inserts new items in
+/// `Starting` (or `Present` when motion is reduced/instant), and returns IDs of any oldest
+/// active items exceeding the 2-toast cap for graceful exit dismissal.
+fn upsert_toast_item(
+    list: &mut Vec<ToastItem>,
+    id: u64,
+    key: String,
+    kind: ToastKind,
+    message: String,
+    instant_motion: bool,
+) -> Vec<u64> {
+    if let Some(pos) = list.iter().position(|t| t.key == key) {
+        let mut existing = list.remove(pos);
+        let next_status = if instant_motion || existing.status == ToastTransitionStatus::Present {
+            ToastTransitionStatus::Present
+        } else {
+            ToastTransitionStatus::Starting
+        };
+        existing.id = id;
+        existing.kind = kind;
+        existing.message = message;
+        existing.status = next_status;
+        list.push(existing);
+    } else {
+        list.push(ToastItem {
+            id,
+            key,
+            kind,
+            message,
+            status: if instant_motion {
+                ToastTransitionStatus::Present
+            } else {
+                ToastTransitionStatus::Starting
+            },
+        });
+    }
+
+    let mut overflow_ids = Vec::new();
+    let active_count = list
+        .iter()
+        .filter(|t| t.status != ToastTransitionStatus::Ending)
+        .count();
+    if active_count > 2 {
+        let mut to_evict = active_count - 2;
+        for item in list.iter() {
+            if to_evict == 0 {
+                break;
+            }
+            if item.id != id && item.status != ToastTransitionStatus::Ending {
+                overflow_ids.push(item.id);
+                to_evict -= 1;
+            }
+        }
+    }
+    overflow_ids
 }
 
 fn load_service_dirs(storage: &ProfileStorage) -> (String, String) {
@@ -5281,5 +5392,76 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn toast_queue_deduplicates_promotes_and_evicts_cleanly() {
+        let mut list = Vec::new();
+
+        // First two distinct toasts enter `Starting` cleanly without evicting
+        assert!(upsert_toast_item(
+            &mut list,
+            1,
+            "copy".into(),
+            ToastKind::Success,
+            "已复制".into(),
+            false
+        )
+        .is_empty());
+        assert!(upsert_toast_item(
+            &mut list,
+            2,
+            "save".into(),
+            ToastKind::Info,
+            "已保存".into(),
+            false
+        )
+        .is_empty());
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].status, ToastTransitionStatus::Starting);
+        list[0].status = ToastTransitionStatus::Present;
+
+        // Deduplicating existing key moves it to the newest slot and preserves `Present`
+        assert!(upsert_toast_item(
+            &mut list,
+            3,
+            "copy".into(),
+            ToastKind::Warn,
+            "请重试复制".into(),
+            false
+        )
+        .is_empty());
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].key, "save");
+        assert_eq!(list[1].key, "copy");
+        assert_eq!(list[1].kind, ToastKind::Warn);
+        assert_eq!(list[1].message, "请重试复制");
+        assert_eq!(list[1].status, ToastTransitionStatus::Present);
+
+        // Adding a 3rd distinct key returns oldest active item ID (2) for graceful exit dismissal
+        let evicted = upsert_toast_item(
+            &mut list,
+            4,
+            "err".into(),
+            ToastKind::Error,
+            "连接失败".into(),
+            false,
+        );
+        assert_eq!(evicted, vec![2]);
+
+        // Reviving an `Ending` toast with the same key restarts it in `Starting`
+        list[0].status = ToastTransitionStatus::Ending;
+        assert!(upsert_toast_item(
+            &mut list,
+            5,
+            "save".into(),
+            ToastKind::Success,
+            "再次保存".into(),
+            false
+        )
+        .len() == 1);
+        let revived = list.iter().find(|t| t.key == "save").unwrap();
+        assert_eq!(revived.id, 5);
+        assert_eq!(revived.status, ToastTransitionStatus::Starting);
     }
 }

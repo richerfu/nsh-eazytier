@@ -1291,7 +1291,15 @@ fn desktop_inspector_sheet(store: AppStore, open: Memo<bool>) -> impl IntoElemen
                                 None => view().into_element(),
                             })
                         })),
-                ),
+                )
+                .child(when(
+                    move || {
+                        store.active_modal.get() == ModalKind::None
+                            && !store.command_open.get()
+                            && !store.desktop_settings_open.get()
+                    },
+                    move || crate::shell::store_toast_overlay(store),
+                )),
         )
 }
 
