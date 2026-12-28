@@ -17,8 +17,9 @@ use easytier_gui_core::{
     StoredProfileMeta, StructuredError, StunProbeResult, TcpProbeResult, ThemeMode,
     TrafficRingBuffer, TrafficSample, ValidationReport, VpnPortalClientConfig,
     VpnPortalClientPatch, VpnPortalPatchAction, allocate_next_wg_client_ip, build_share_artifacts,
-    detect_local_subnets, generate_toml, generate_x25519_keypair, merge_toml, parse_toml,
-    probe_dns, probe_http, probe_stun_udp, probe_tcp, smart_import_text,
+    detect_local_subnets, generate_clash_mihomo_snippet, generate_desktop_bypass_snippet,
+    generate_sing_box_snippet, generate_toml, generate_x25519_keypair, is_vpn_preempted_reason,
+    merge_toml, parse_toml, probe_dns, probe_http, probe_stun_udp, probe_tcp, smart_import_text,
 };
 use nsh_core::prelude::*;
 use uuid::Uuid;
@@ -2007,31 +2008,17 @@ impl AppStore {
                             store.ingest_instance_snapshot(id, info);
                             store.sync_platform_live_status();
                         }),
-                        on_vpn_stopped: Box::new(move |maybe_id| {
+                        on_vpn_stopped: Box::new(move |maybe_id, reason| {
                             let _ = platform_stop_ref.acknowledge_vpn_lifecycle_settled();
                             store.orphan_recovery.set(OrphanRecoveryStatus::Clean);
                             let target_id = maybe_id
                                 .or_else(|| single_tun_stop.active_instance())
                                 .or_else(|| store.selected_id.get_untracked());
                             if let Some(id) = target_id {
-                                store.set_extension_hosted(id, false);
-                                let _ = single_tun_stop.cancel_or_stop(id);
-                                batch(|| {
-                                    store.set_instance_state(id, ConnectionState::Disconnected);
-                                    store.runtime_infos.update(|map| {
-                                        map.remove(&id);
-                                    });
-                                    store.traffic_history.update(|map| {
-                                        map.remove(&id);
-                                    });
-                                    store.pending_reconnect_ids.update(|set| {
-                                        set.remove(&id);
-                                    });
-                                });
-                                store.push_app_log(
-                                    LogLevel::Info,
-                                    Some(id),
-                                    "HarmonyOS :vpn extension stopped",
+                                store.handle_external_vpn_stopped(
+                                    id,
+                                    reason,
+                                    "HarmonyOS :vpn extension",
                                 );
                             }
                             store.sync_platform_live_status();
@@ -2114,29 +2101,15 @@ impl AppStore {
                             store.ingest_instance_snapshot(id, info);
                             store.sync_platform_live_status();
                         }),
-                        on_vpn_stopped: Box::new(move |maybe_id| {
+                        on_vpn_stopped: Box::new(move |maybe_id, reason| {
                             let target_id = maybe_id
                                 .or_else(|| single_tun_mob_stop.active_instance())
                                 .or_else(|| store.selected_id.get_untracked());
                             if let Some(id) = target_id {
-                                store.set_extension_hosted(id, false);
-                                let _ = single_tun_mob_stop.cancel_or_stop(id);
-                                batch(|| {
-                                    store.set_instance_state(id, ConnectionState::Disconnected);
-                                    store.runtime_infos.update(|map| {
-                                        map.remove(&id);
-                                    });
-                                    store.traffic_history.update(|map| {
-                                        map.remove(&id);
-                                    });
-                                    store.pending_reconnect_ids.update(|set| {
-                                        set.remove(&id);
-                                    });
-                                });
-                                store.push_app_log(
-                                    LogLevel::Info,
-                                    Some(id),
-                                    "Mobile VPN tunnel stopped",
+                                store.handle_external_vpn_stopped(
+                                    id,
+                                    reason,
+                                    "Mobile VPN tunnel",
                                 );
                             }
                             store.sync_platform_live_status();
@@ -4077,6 +4050,113 @@ impl AppStore {
 
     pub fn refresh_local_subnets(&self) {
         self.local_subnets.set(detect_local_subnets());
+    }
+
+    /// Handles an asynchronous stop notification emitted by HarmonyOS `VpnExtensionAbility`,
+    /// Android `VpnService`, or iOS `NEPacketTunnelProvider`. When another VPN application
+    /// preempts the single system VPN slot (`system_revoked`, `extension_destroyed`, etc.) while
+    /// EasyTier was active, surfaces a friendly actionable tip recommending VPN Coexistence Mode.
+    pub fn handle_external_vpn_stopped(
+        &self,
+        id: Uuid,
+        reason: Option<String>,
+        source_label: &str,
+    ) {
+        let prev_state = self.connection_state_untracked(id);
+        let was_active = matches!(
+            prev_state,
+            ConnectionState::Connected { .. }
+                | ConnectionState::Connecting
+                | ConnectionState::Authorizing
+        );
+
+        self.set_extension_hosted(id, false);
+        let _ = self.svc().single_tun.cancel_or_stop(id);
+        batch(|| {
+            self.set_instance_state(id, ConnectionState::Disconnected);
+            self.runtime_infos.update(|map| {
+                map.remove(&id);
+            });
+            self.traffic_history.update(|map| {
+                map.remove(&id);
+            });
+            self.pending_reconnect_ids.update(|set| {
+                set.remove(&id);
+            });
+        });
+
+        let preempted = was_active && is_vpn_preempted_reason(reason.as_deref());
+        let reason_txt = reason.as_deref().unwrap_or("stopped");
+        self.push_app_log(
+            if preempted {
+                LogLevel::Warn
+            } else {
+                LogLevel::Info
+            },
+            Some(id),
+            format!("{source_label} stopped ({reason_txt})"),
+        );
+
+        if preempted {
+            let msg = if self.language() == Language::ZhCn {
+                "系统 VPN 已被其他应用接管，EasyTier 已断开。可在编辑配置中开启「VPN 共存模式 (无 TUN + SOCKS5)」与其他 VPN 同时运行。"
+            } else {
+                "System VPN was taken over by another app. Enable VPN Coexistence Mode (No-TUN + SOCKS5) in profile settings to run alongside another VPN."
+            };
+            self.show_toast("vpn-preempted", ToastKind::Warn, msg);
+        }
+    }
+
+    fn resolve_coexistence_context(
+        &self,
+        cfg: &NetworkConfig,
+    ) -> (Option<String>, Vec<easytier_gui_core::SubnetRouteEntry>) {
+        self.runtime_infos
+            .get_untracked()
+            .get(&cfg.instance_id)
+            .map(|info| {
+                (
+                    info.node_info.virtual_ipv4.clone(),
+                    info.subnet_routes.clone(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// Copies a ready-to-paste Clash / Mihomo / FlClash / Stash YAML rule snippet for `cfg`.
+    pub fn copy_coexistence_clash_rules(&self, cfg: &NetworkConfig) {
+        let (live_ip, live_routes) = self.resolve_coexistence_context(cfg);
+        let snippet = generate_clash_mihomo_snippet(cfg, live_ip.as_deref(), &live_routes);
+        let msg = if self.language() == Language::ZhCn {
+            "已复制 Clash / Mihomo 共存分流规则"
+        } else {
+            "Copied Clash / Mihomo coexistence rules"
+        };
+        self.copy_text(snippet, "coexist-clash", msg);
+    }
+
+    /// Copies a ready-to-paste sing-box JSON rule snippet for `cfg`.
+    pub fn copy_coexistence_singbox_rules(&self, cfg: &NetworkConfig) {
+        let (live_ip, live_routes) = self.resolve_coexistence_context(cfg);
+        let snippet = generate_sing_box_snippet(cfg, live_ip.as_deref(), &live_routes);
+        let msg = if self.language() == Language::ZhCn {
+            "已复制 sing-box 共存分流规则"
+        } else {
+            "Copied sing-box coexistence rules"
+        };
+        self.copy_text(snippet, "coexist-singbox", msg);
+    }
+
+    /// Copies a Desktop dual-TUN bypass CIDR & direct-peer rule snippet for `cfg`.
+    pub fn copy_coexistence_bypass_rules(&self, cfg: &NetworkConfig) {
+        let (live_ip, live_routes) = self.resolve_coexistence_context(cfg);
+        let snippet = generate_desktop_bypass_snippet(cfg, live_ip.as_deref(), &live_routes);
+        let msg = if self.language() == Language::ZhCn {
+            "已复制双 TUN 代理绕过网段规则"
+        } else {
+            "Copied dual-TUN proxy bypass rules"
+        };
+        self.copy_text(snippet, "coexist-bypass", msg);
     }
 
     pub fn push_app_log(&self, level: LogLevel, instance_id: Option<Uuid>, msg: impl Into<String>) {

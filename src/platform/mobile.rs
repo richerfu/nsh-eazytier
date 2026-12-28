@@ -15,7 +15,7 @@ use super::{
 pub type MobileVpnReadyFn =
     Box<dyn Fn(Option<Uuid>, Option<u64>, Option<i32>, Option<RunningInstanceInfo>) + 'static>;
 pub type MobileVpnTelemetryFn = Box<dyn Fn(Option<Uuid>, RunningInstanceInfo) + 'static>;
-pub type MobileVpnStoppedFn = Box<dyn Fn(Option<Uuid>) + 'static>;
+pub type MobileVpnStoppedFn = Box<dyn Fn(Option<Uuid>, Option<String>) + 'static>;
 pub type MobileVpnErrorFn = Box<dyn Fn(Option<Uuid>, String) + 'static>;
 
 /// Mobile host event callback bundle for Android (`VpnService`) and iOS (`NEPacketTunnelProvider`).
@@ -66,7 +66,14 @@ pub fn attach_mobile_host_listeners(callbacks: MobileHostCallbacks) {
     let on_vpn_stopped = callbacks.on_vpn_stopped;
     on_host_event("easytier.vpnStopped", move |val| {
         let instance_id = parse_mobile_instance_id(val);
-        on_vpn_stopped(instance_id);
+        let reason = val
+            .get("reason")
+            .or_else(|| val.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        on_vpn_stopped(instance_id, reason);
     });
 
     let on_vpn_error = callbacks.on_vpn_error;

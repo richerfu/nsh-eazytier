@@ -48,7 +48,7 @@ pub struct HarmonyVpnReadyEvent {
 pub type HarmonyVpnConnectingFn = Box<dyn Fn(Option<Uuid>, Option<u64>) + 'static>;
 pub type HarmonyVpnReadyFn = Box<dyn Fn(HarmonyVpnReadyEvent) + 'static>;
 pub type HarmonyVpnTelemetryFn = Box<dyn Fn(Option<Uuid>, RunningInstanceInfo) + 'static>;
-pub type HarmonyVpnStoppedFn = Box<dyn Fn(Option<Uuid>) + 'static>;
+pub type HarmonyVpnStoppedFn = Box<dyn Fn(Option<Uuid>, Option<String>) + 'static>;
 pub type HarmonyVpnErrorFn = Box<dyn Fn(Option<Uuid>, String) + 'static>;
 
 /// HarmonyOS host event callback bundle subscribed at app root initialization.
@@ -226,7 +226,14 @@ impl HarmonyOsBridge {
         let on_vpn_stopped = callbacks.on_vpn_stopped;
         on_host_event("easytier.vpnStopped", move |val| {
             let instance_id = parse_optional_instance_id(val);
-            on_vpn_stopped(instance_id);
+            let reason = val
+                .get("reason")
+                .or_else(|| val.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            on_vpn_stopped(instance_id, reason);
         });
 
         let on_vpn_error = callbacks.on_vpn_error;

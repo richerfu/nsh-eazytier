@@ -12,7 +12,7 @@
 
 use easytier_gui_core::{
     ConnectionState, DhcpMode, HealthState, Language, NatType, NetworkConfig, RouteKind,
-    RunningInstanceInfo,
+    RunningInstanceInfo, is_vpn_coexistence_mode, parse_socks5_host_port,
 };
 use nsh_base::button;
 use nsh_core::prelude::*;
@@ -462,6 +462,13 @@ fn render_phone_connection_details_body(store: AppStore, id: Uuid) -> AnyElement
             })),
             None,
             identity_rows,
+        ))
+        .child(when(
+            move || {
+                with_profile(store, id, |p| !p.flags.enable_tun || p.socks5_proxy.is_some())
+                    .unwrap_or(false)
+            },
+            move || render_coexistence_details_card(store, id, true),
         ))
         .child(inset_group(
             Some(SharedString::from(if is_zh_init {
@@ -1790,6 +1797,15 @@ fn render_desktop_connection_card(
                                     },
                                     move || SharedString::from(resolve_core_version(store, id)),
                                     true,
+                                ))
+                                .child(when(
+                                    move || {
+                                        with_profile(store, id, |p| {
+                                            !p.flags.enable_tun || p.socks5_proxy.is_some()
+                                        })
+                                        .unwrap_or(false)
+                                    },
+                                    move || render_coexistence_details_card(store, id, false),
                                 )),
                         ),
                 )
@@ -2992,17 +3008,26 @@ fn render_phone_hero_card(store: AppStore, id: Uuid) -> View {
                     p.flags.mtu,
                     p.flags.enable_encryption,
                     p.flags.encryption_algorithm.display_name().to_string(),
+                    p.socks5_proxy.clone(),
                 )
             });
 
             let mut chips = Vec::with_capacity(3);
-            if let Some((enable_tun, cfg_mtu, enable_enc, enc_name)) = prof_caps {
+            if let Some((enable_tun, cfg_mtu, enable_enc, enc_name, socks5)) = prof_caps {
                 if !enable_tun {
-                    chips.push(if is_zh {
-                        "无网卡模式".to_string()
+                    if let Some((_, port)) = socks5.as_deref().and_then(parse_socks5_host_port) {
+                        chips.push(if is_zh {
+                            format!("共存 · SOCKS5 :{port}")
+                        } else {
+                            format!("Coexist · :{port}")
+                        });
                     } else {
-                        "No-TUN".to_string()
-                    });
+                        chips.push(if is_zh {
+                            "无网卡模式".to_string()
+                        } else {
+                            "No-TUN".to_string()
+                        });
+                    }
                 } else {
                     let live_mtu = inf.as_ref().map(|i| i.node_info.mtu).unwrap_or(0);
                     let mtu = if live_mtu > 0 { live_mtu } else { cfg_mtu };
@@ -3630,5 +3655,153 @@ fn build_profile_subtitle(
         }
     } else {
         ip_part
+    }
+}
+
+/// Renders the active VPN Coexistence (`no_tun` + SOCKS5) summary and one-tap Clash / sing-box
+/// rule copy controls inside Connection Details across Phone, Pad, and Desktop.
+fn render_coexistence_details_card(store: AppStore, id: Uuid, is_phone: bool) -> View {
+    let socks_label = move || {
+        with_profile(store, id, |p| {
+            p.socks5_proxy
+                .clone()
+                .unwrap_or_else(|| "—".to_string())
+        })
+        .unwrap_or_else(|| "—".to_string())
+    };
+    let mode_label = move || {
+        let is_zh = store.language() == Language::ZhCn;
+        let coexist = with_profile(store, id, is_vpn_coexistence_mode).unwrap_or(false);
+        SharedString::from(if coexist {
+            if is_zh {
+                "无 TUN + SOCKS5 共存"
+            } else {
+                "No-TUN + SOCKS5 Coexistence"
+            }
+        } else if is_zh {
+            "无虚拟网卡 (no_tun)"
+        } else {
+            "No-TUN Userspace"
+        })
+    };
+
+    let clash_btn = app_button_icon(
+        ButtonKind::Default,
+        ButtonSize::Sm,
+        Icon::Copy,
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "复制 Clash 规则"
+            } else {
+                "Copy Clash Rules"
+            })
+        },
+        move || {
+            if let Some(cfg) = store.profile_by_id(id) {
+                store.copy_coexistence_clash_rules(&cfg);
+            }
+        },
+    )
+    .test_id("details-copy-clash-rules");
+
+    let singbox_btn = app_button_icon(
+        ButtonKind::Default,
+        ButtonSize::Sm,
+        Icon::Copy,
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "复制 sing-box 规则"
+            } else {
+                "Copy sing-box Rules"
+            })
+        },
+        move || {
+            if let Some(cfg) = store.profile_by_id(id) {
+                store.copy_coexistence_singbox_rules(&cfg);
+            }
+        },
+    )
+    .test_id("details-copy-singbox-rules");
+
+    let buttons_row = if is_phone {
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(clash_btn.flex_1().min_w(px(0.0)))
+            .child(singbox_btn.flex_1().min_w(px(0.0)))
+    } else {
+        view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(clash_btn)
+            .child(singbox_btn)
+    };
+
+    let body = view()
+        .test_id("coexistence-details-card")
+        .w_full()
+        .p(px(if is_phone { 14.0 } else { 10.0 }))
+        .rounded(px(if is_phone {
+            radius::MOBILE_CARD
+        } else {
+            radius::INSET
+        }))
+        .bg(if is_phone {
+            theme::mobile_card
+        } else {
+            theme::surface_inset
+        })
+        .gap(px(8.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(move || {
+                        if store.language() == Language::ZhCn {
+                            "VPN 共存代理"
+                        } else {
+                            "VPN Coexistence Proxy"
+                        }
+                    })
+                    .text_size(px(font_size::CAPTION))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::fg),
+                )
+                .child(status_pill(Tone::Info, mode_label, false)),
+        )
+        .child(
+            text(move || format!("SOCKS5: {}", socks_label()))
+                .font_family(mono_font())
+                .text_size(px(font_size::CAPTION))
+                .text_color(theme::muted_fg),
+        )
+        .child(buttons_row);
+
+    if is_phone {
+        view()
+            .w_full()
+            .gap(px(6.0))
+            .child(section_head(
+                move || {
+                    SharedString::from(if store.language() == Language::ZhCn {
+                        "VPN 共存与代理分流"
+                    } else {
+                        "VPN Coexistence & Proxy Rules"
+                    })
+                },
+                None,
+            ))
+            .child(body)
+    } else {
+        view().w_full().pt(px(8.0)).child(body)
     }
 }
