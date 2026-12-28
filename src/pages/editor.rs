@@ -10,10 +10,11 @@
 
 use easytier_gui_core::{
     AclAction, AclChain, AclChainType, AclConfig, AclGroupDeclaration, AclIntentRule, AclProtocol,
-    AuthMode, CompressionAlgo, DhcpMode, DnsConfig, DnsRecord, DnsRecordType, DnsZoneConfig,
-    EncryptionAlgorithm, P2pMode, PeerConfig, PortForwardConfig, PortForwardProto,
-    ProxyNetworkConfig, ValidationSeverity, generate_random_secret, generate_x25519_keypair,
-    parse_derp_map_json,
+    AuthMode, CompressionAlgo, DEFAULT_COEXISTENCE_SOCKS5_URI, DhcpMode, DnsConfig, DnsRecord,
+    DnsRecordType, DnsZoneConfig, EncryptionAlgorithm, Language, P2pMode, PeerConfig,
+    PortForwardConfig, PortForwardProto, ProxyNetworkConfig, ValidationSeverity,
+    disable_vpn_coexistence_mode, enable_vpn_coexistence_mode, generate_random_secret,
+    generate_x25519_keypair, is_vpn_coexistence_mode, parse_derp_map_json,
 };
 use nsh_base::{SelectItem, editor as code_editor};
 use nsh_core::{element::desktop::title_bar as title_bar_insets, prelude::*};
@@ -823,6 +824,54 @@ fn phone_editor_root(store: AppStore) -> AnyElement {
                 .into_element(),
             view()
                 .px(px(16.0))
+                .child(
+                    switch_row(
+                        move || {
+                            SharedString::from(if store.language() == Language::ZhCn {
+                                "VPN 共存模式 (无 TUN + SOCKS5)"
+                            } else {
+                                "VPN Coexistence (No-TUN + SOCKS5)"
+                            })
+                        },
+                        Some(SharedString::from(if store.language() == Language::ZhCn {
+                            "不占用系统 VPN 槽位，可与 Clash / sing-box 等 VPN 同时运行"
+                        } else {
+                            "Skips OS VPN slot so EasyTier coexists with Clash / sing-box"
+                        })),
+                        move || {
+                            store
+                                .editor_draft
+                                .get()
+                                .map(|d| is_vpn_coexistence_mode(&d))
+                                .unwrap_or(false)
+                        },
+                        is_ro,
+                        move |on| {
+                            store.update_draft(|d| {
+                                if on {
+                                    enable_vpn_coexistence_mode(d, None);
+                                } else {
+                                    disable_vpn_coexistence_mode(d);
+                                }
+                            })
+                        },
+                    )
+                    .test_id("editor-vpn-coexistence-toggle"),
+                )
+                .into_element(),
+            when(
+                move || {
+                    store
+                        .editor_draft
+                        .get()
+                        .map(|d| !d.flags.enable_tun)
+                        .unwrap_or(false)
+                },
+                move || editor_coexistence_inline_panel(store, true, is_ro),
+            )
+            .into_element(),
+            view()
+                .px(px(16.0))
                 .child(switch_row(
                     "DHCP 自动分配 IPv4",
                     None,
@@ -1507,6 +1556,109 @@ fn basic_section(store: AppStore, is_phone: bool) -> AnyElement {
                         move |on| store.update_draft(|d| d.flags.enable_tun = on),
                     )),
             )
+            .child(
+                view()
+                    .test_id("editor-vpn-coexistence-toggle")
+                    .w_full()
+                    .child(form_bool(
+                        is_phone,
+                        move || {
+                            SharedString::from(if store.language() == Language::ZhCn {
+                                "VPN 共存模式 (无 TUN + SOCKS5)"
+                            } else {
+                                "VPN Coexistence Mode (No-TUN + SOCKS5)"
+                            })
+                        },
+                        Some(SharedString::from(if store.language() == Language::ZhCn {
+                            "自动关闭 TUN 并启用本地 SOCKS5（默认 10852），与 Clash / sing-box 共存无冲突"
+                        } else {
+                            "Disables TUN and enables local SOCKS5 (10852) to coexist with Clash / sing-box"
+                        })),
+                        move || {
+                            store
+                                .editor_draft
+                                .get()
+                                .map(|d| is_vpn_coexistence_mode(&d))
+                                .unwrap_or(false)
+                        },
+                        is_ro,
+                        move |on| {
+                            store.update_draft(|d| {
+                                if on {
+                                    enable_vpn_coexistence_mode(d, None);
+                                } else {
+                                    disable_vpn_coexistence_mode(d);
+                                }
+                            })
+                        },
+                    )),
+            )
+            .child(when(
+                move || {
+                    store
+                        .editor_draft
+                        .get()
+                        .map(|d| !d.flags.enable_tun)
+                        .unwrap_or(false)
+                },
+                move || editor_coexistence_inline_panel(store, false, is_ro),
+            ))
+            .child(when(
+                move || {
+                    store.target_platform().is_desktop_shell()
+                        && store
+                            .editor_draft
+                            .get()
+                            .map(|d| d.flags.enable_tun)
+                            .unwrap_or(true)
+                },
+                move || {
+                    view()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(radius::INSET))
+                        .bg(theme::surface_inset)
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || {
+                                if store.language() == Language::ZhCn {
+                                    "桌面双 TUN 共存：在 Clash / sing-box 中排除 EasyTier 虚拟网段与节点即可同时运行"
+                                } else {
+                                    "Desktop dual-TUN: exclude EasyTier CIDRs & bootstrap peers in Clash / sing-box"
+                                }
+                            })
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .text_size(px(font_size::MICRO))
+                            .text_color(theme::muted_fg),
+                        )
+                        .child(
+                            app_button_icon(
+                                ButtonKind::Default,
+                                ButtonSize::Xs,
+                                Icon::Copy,
+                                move || {
+                                    SharedString::from(if store.language() == Language::ZhCn {
+                                        "复制绕过网段"
+                                    } else {
+                                        "Copy Bypass Rules"
+                                    })
+                                },
+                                move || {
+                                    if let Some(draft) = store.editor_draft.get_untracked() {
+                                        store.copy_coexistence_bypass_rules(&draft);
+                                    }
+                                },
+                            )
+                            .test_id("editor-copy-bypass-rules"),
+                        )
+                },
+            ))
             .child(hairline())
             .child(form_bool(
                 is_phone,
@@ -5493,4 +5645,109 @@ fn phone_input_row(
         )
         .child(app_input(value, placeholder, disabled, monospace, on_change))
         .into_element()
+}
+
+/// Inline VPN Coexistence Mode (`no_tun` + local SOCKS5) helper panel inside Config Editor.
+fn editor_coexistence_inline_panel(
+    store: AppStore,
+    is_phone: bool,
+    is_ro: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    let socks_inp = app_input(
+        move || {
+            SharedString::from(
+                store
+                    .editor_draft
+                    .get()
+                    .and_then(|d| d.socks5_proxy)
+                    .unwrap_or_default(),
+            )
+        },
+        SharedString::from(DEFAULT_COEXISTENCE_SOCKS5_URI),
+        is_ro,
+        true,
+        move |v| {
+            store.update_draft(|d| {
+                d.socks5_proxy = (!v.trim().is_empty()).then_some(v);
+            });
+        },
+    )
+    .test_id("editor-coexistence-socks5-input");
+
+    let clash_btn = app_button_icon(
+        ButtonKind::Default,
+        ButtonSize::Sm,
+        Icon::Copy,
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "复制 Clash / Mihomo 规则"
+            } else {
+                "Copy Clash / Mihomo Rules"
+            })
+        },
+        move || {
+            if let Some(draft) = store.editor_draft.get_untracked() {
+                store.copy_coexistence_clash_rules(&draft);
+            }
+        },
+    )
+    .test_id("editor-copy-clash-rules");
+
+    let singbox_btn = app_button_icon(
+        ButtonKind::Default,
+        ButtonSize::Sm,
+        Icon::Copy,
+        move || {
+            SharedString::from(if store.language() == Language::ZhCn {
+                "复制 sing-box 规则"
+            } else {
+                "Copy sing-box Rules"
+            })
+        },
+        move || {
+            if let Some(draft) = store.editor_draft.get_untracked() {
+                store.copy_coexistence_singbox_rules(&draft);
+            }
+        },
+    )
+    .test_id("editor-copy-singbox-rules");
+
+    let actions: View = if is_phone {
+        view()
+            .w_full()
+            .gap(px(6.0))
+            .child(clash_btn.w_full())
+            .child(singbox_btn.w_full())
+    } else {
+        view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(clash_btn)
+            .child(singbox_btn)
+    };
+
+    view()
+        .test_id("editor-coexistence-panel")
+        .w_full()
+        .px(px(if is_phone { 16.0 } else { 12.0 }))
+        .py(px(10.0))
+        .rounded(px(if is_phone { 0.0 } else { radius::INSET }))
+        .bg(theme::surface_inset)
+        .gap(px(8.0))
+        .child(
+            text(move || {
+                if store.language() == Language::ZhCn {
+                    "共存代理监听地址 (SOCKS5)：在 Clash / Mihomo / sing-box 中将虚拟网段分流到此端口即可与现有 VPN 同时运行（注：UDP 场景建议使用服务端 VPN 入口 WireGuard）。"
+                } else {
+                    "Coexistence SOCKS5 listener: route mesh CIDRs in Clash / Mihomo / sing-box to this port to coexist with another VPN."
+                }
+            })
+            .text_size(px(font_size::MICRO))
+            .text_color(theme::muted_fg),
+        )
+        .child(socks_inp)
+        .child(actions)
 }

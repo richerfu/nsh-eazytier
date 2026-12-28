@@ -2776,3 +2776,97 @@ fn split_tunnel_handles_restricted_and_loaded_app_lists_with_manual_bundle_ids()
     hm_pc.press("id:split-tunnel-add-btn").unwrap();
     hm_pc.wait_for("text:com.huawei.hmos.files").unwrap();
 }
+
+#[test]
+fn vpn_coexistence_mode_toggle_rule_copy_and_preemption_handling() {
+    let _guard = IsolatedStateGuard::acquire();
+
+    // 1. Narrow 360pt HarmonyOS Phone: toggle VPN Coexistence Mode (`no_tun` + SOCKS5),
+    //    verify inline SOCKS5 input + Clash/sing-box copy buttons fit cleanly inside 360pt,
+    //    save profile, verify Phone Hero capability chip & Connection Details Coexistence card!
+    let mut phone = start_viewport(
+        360.0,
+        780.0,
+        Os::Android,
+        Some("harmonyos"),
+        Idiom::Phone,
+        ReservedRegions::NONE,
+    );
+    phone.wait_for("id:shell-phone").unwrap();
+    phone.press("id:phone-hero-edit-btn").unwrap();
+    phone.wait_for("id:phone-page-editor-root").unwrap();
+    phone.wait_for("id:editor-vpn-coexistence-toggle").unwrap();
+    assert!(
+        !phone
+            .screen()
+            .matches("id:editor-coexistence-panel")
+            .unwrap(),
+        "Coexistence panel should be hidden while TUN mode is active"
+    );
+
+    phone.press("id:editor-vpn-coexistence-toggle").unwrap();
+    phone.wait_for("id:editor-coexistence-panel").unwrap();
+    phone.wait_for("id:editor-coexistence-socks5-input").unwrap();
+    phone.wait_for("id:editor-copy-clash-rules").unwrap();
+    phone.wait_for("id:editor-copy-singbox-rules").unwrap();
+
+    for tid in [
+        "id:editor-coexistence-socks5-input",
+        "id:editor-copy-clash-rules",
+        "id:editor-copy-singbox-rules",
+    ] {
+        let b = assert_visible_bounds(&phone, tid, 120.0, 28.0);
+        assert!(
+            b.origin.x.0 >= 0.0 && b.origin.x.0 + b.size.width.0 <= 360.5,
+            "360pt Phone `{tid}` must fit cleanly without horizontal overflow: {b:?}"
+        );
+    }
+
+    // Copy Clash & sing-box rules emit confirmation top tips
+    phone.press("id:editor-copy-clash-rules").unwrap();
+    phone.wait_for("已复制 Clash / Mihomo 共存分流规则").unwrap();
+    phone.press("id:editor-copy-singbox-rules").unwrap();
+    phone.wait_for("已复制 sing-box 共存分流规则").unwrap();
+
+    // Save config and verify Phone Home Hero & Connection Details surface Coexistence SOCKS5 :10852
+    phone.press("role:button[保存]").unwrap();
+    phone.wait_for("id:phone-tab-bar").unwrap();
+    phone.press("id:master-switch").unwrap();
+    phone.wait_for("共存 · SOCKS5 :10852").unwrap();
+
+    // Open Connection Details -> verify Coexistence Proxy card & rule copy actions
+    phone.wait_for("连接详情 · 5 节点 · 4 路由").unwrap();
+    phone.press("text:连接详情 · 5 节点 · 4 路由").unwrap();
+    phone.wait_for("id:phone-page-connection-details").unwrap();
+    phone.wait_for("id:coexistence-details-card").unwrap();
+    phone.wait_for("SOCKS5: socks5://127.0.0.1:10852").unwrap();
+    phone.wait_for("id:details-copy-clash-rules").unwrap();
+    phone.wait_for("id:details-copy-singbox-rules").unwrap();
+
+    drop(phone);
+
+    // 2. Desktop macOS: verify dual-TUN bypass rule copy when TUN is active + coexistence toggle
+    let mut desktop = start_viewport(
+        1360.0,
+        840.0,
+        Os::MacOs,
+        None,
+        Idiom::Desktop,
+        ReservedRegions::NONE,
+    );
+    desktop.wait_for("id:shell-desktop").unwrap();
+    desktop.press("role:button[编辑]").unwrap();
+    desktop.wait_for("id:editor-vpn-coexistence-toggle").unwrap();
+    // Because profile was saved with coexistence mode above, panel is immediately visible;
+    // toggling coexistence OFF restores TUN mode and reveals Desktop dual-TUN bypass copy button!
+    desktop.wait_for("id:editor-coexistence-panel").unwrap();
+    desktop
+        .press("id:editor-vpn-coexistence-toggle >> text:VPN 共存模式 (无 TUN + SOCKS5)")
+        .unwrap();
+    desktop
+        .wait_for_gone("id:editor-coexistence-panel", GONE_TIMEOUT)
+        .unwrap();
+    desktop.wait_for("id:editor-copy-bypass-rules").unwrap();
+    desktop.press("id:editor-copy-bypass-rules").unwrap();
+    desktop.wait_for("已复制双 TUN 代理绕过网段规则").unwrap();
+}

@@ -3,6 +3,7 @@
 //! Zero UI dependencies and zero unguarded OS-specific imports so it compiles cleanly on
 //! Windows, macOS, Linux, Android, iOS, and HarmonyOS.
 
+pub mod coexistence;
 pub mod config;
 #[cfg(feature = "embedded-easytier")]
 pub mod embedded_driver;
@@ -17,6 +18,12 @@ pub mod toml_codec;
 pub const EASYTIER_COMPAT_VERSION: &str = "2.7.2";
 pub const MAX_VPN_PORTAL_CLIENTS: usize = 64;
 
+pub use coexistence::{
+    DEFAULT_COEXISTENCE_SOCKS5_PORT, DEFAULT_COEXISTENCE_SOCKS5_URI, collect_coexistence_cidrs,
+    disable_vpn_coexistence_mode, enable_vpn_coexistence_mode, generate_clash_mihomo_snippet,
+    generate_desktop_bypass_snippet, generate_sing_box_snippet, is_vpn_coexistence_mode,
+    is_vpn_preempted_reason, parse_socks5_host_port,
+};
 pub use config::{
     AclAction, AclChain, AclChainType, AclConfig, AclGroupDeclaration, AclGroupInfo,
     AclIntentRule, AclProtocol, AclRule, AuthMode, CompressionAlgo, ConfigPermission,
