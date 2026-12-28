@@ -745,6 +745,12 @@ fn pad_inspector_sheet(store: AppStore) -> impl IntoElement {
                                 None => view().into_element(),
                             })
                         })),
-                ),
+                )
+                .child(when(
+                    move || {
+                        store.active_modal.get() == ModalKind::None && !store.command_open.get()
+                    },
+                    move || crate::shell::store_toast_overlay(store),
+                )),
         )
 }

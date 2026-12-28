@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use nsh_base::{
     Anchor, CommandEntry, CommandGroup, CommandItem, ContextMenuElement, MenuElement, SheetEvent,
-    ToastManager, ToastMotion, ToastOptions, ToastStackState, ToastTransitionStatus, button,
-    command, context_menu, dialog, menu, menu_item, menu_separator, sheet, toast, toast_stack,
+    SwipeDirection, ToastManager, ToastMotion, ToastOptions, ToastStackState,
+    ToastTransitionStatus, button, command, context_menu, dialog, menu, menu_item,
+    menu_separator, sheet, toast, toast_stack,
 };
 use nsh_core::{prelude::*, time::now};
 
@@ -1081,17 +1082,178 @@ impl ToastController {
     }
 }
 
-/// Mounts the compact NSH `ToastStack` (`min-h 34pt`, `max-w 320pt`, `8pt` radius, `14pt` SVG icon).
+/// Shared crisp spring motion for all Top Tips stacks (`store_toast_overlay` & `toast_overlay`).
+pub fn top_tip_motion() -> ToastMotion {
+    let mut motion = ToastMotion::sonner();
+    motion.duration = Duration::from_millis(240);
+    motion.exit_duration = Duration::from_millis(160);
+    motion.collapsed_peek = px(10.0);
+    motion.expanded_gap = px(8.0);
+    motion.collapsed_scale_step = 0.04;
+    motion.collapsed_visible = 2;
+    motion
+}
+
+/// Shared floating Top Tip capsule item used across Phone, Pad/Foldable, Desktop, and all modals.
+///
+/// - **Adaptive compact capsule width**: hugs short messages cleanly (`min_w 120–148pt`) instead
+///   of stretching to a giant fixed bar, and wraps long messages gracefully up to 3 lines within
+///   the stack's safe `max_w`.
+/// - **High-contrast semantic badge & rim**: frosted elevated surface (`toast_surface`), crisp
+///   semantic rim border (`toast_border`), and a `22×22pt` rounded-full tinted icon badge.
+/// - **Natural swipe & tap dismissal**: swipe UP for Top-Center (Phone/Pad), swipe RIGHT for
+///   Top-Right (Desktop), tap anywhere to dismiss, plus a subtle `×` button on Desktop and on
+///   longer-lived `Warn`/`Error` tips.
+pub(crate) fn render_top_tip_card<FT, FM, FS, FD>(
+    top_center: bool,
+    is_desktop: bool,
+    tone_fn: FT,
+    message_fn: FM,
+    status_fn: FS,
+    on_dismiss: FD,
+) -> impl IntoElement
+where
+    FT: Fn() -> Tone + 'static,
+    FM: Fn() -> SharedString + 'static,
+    FS: Fn() -> ToastTransitionStatus + 'static,
+    FD: Fn() + 'static,
+{
+    let tone_fn: Rc<dyn Fn() -> Tone> = Rc::new(tone_fn);
+    let message_fn: Rc<dyn Fn() -> SharedString> = Rc::new(message_fn);
+    let on_dismiss: Rc<dyn Fn()> = Rc::new(on_dismiss);
+
+    let tone_glyph = tone_fn.clone();
+    let glyph = move || match tone_glyph() {
+        Tone::Connected => Icon::Check,
+        Tone::Warn | Tone::Relay => Icon::AlertTriangle,
+        Tone::Error => Icon::AlertCircle,
+        _ => Icon::Info,
+    };
+    let tone_fg_rc = tone_fn.clone();
+    let tone_fg = move || theme::tone_colors(tone_fg_rc()).0;
+    let tone_tint_rc = tone_fn.clone();
+    let tone_tint = move || theme::tone_colors(tone_tint_rc()).1;
+    let tone_border_rc = tone_fn.clone();
+    let tone_border = move || theme::toast_border(tone_border_rc());
+    let tone_close_pad = tone_fn.clone();
+    let show_close_pad = move || is_desktop || matches!(tone_close_pad(), Tone::Warn | Tone::Error);
+    let tone_close_btn = tone_fn;
+    let show_close_btn = move || is_desktop || matches!(tone_close_btn(), Tone::Warn | Tone::Error);
+
+    let msg_a11y = message_fn.clone();
+    let dismiss_swipe = on_dismiss.clone();
+    let dismiss_tap = on_dismiss.clone();
+    let dismiss_btn = on_dismiss;
+
+    let swipe_dir = if top_center {
+        SwipeDirection::Up
+    } else {
+        SwipeDirection::Right
+    };
+    let start_cls = if top_center {
+        "opacity-0 -translate-y-3 scale-95"
+    } else {
+        "opacity-0 -translate-y-1.5 translate-x-3 scale-95"
+    };
+    let end_cls = if top_center {
+        "opacity-0 -translate-y-2 scale-95"
+    } else {
+        "opacity-0 translate-x-3 scale-95"
+    };
+
+    let item_wrapper = toast()
+        .transition_status(status_fn)
+        .swipe_direction(Some(swipe_dir))
+        .swipe_threshold(px(36.0))
+        .accessibility_label(move || Some(msg_a11y()))
+        .on_dismiss_request(move || dismiss_swipe())
+        .w_full()
+        .pointer_events(PointerEvents::BoxNone)
+        .transition_all()
+        .duration(move || motion::transition_ms(180.0))
+        .starting_class(start_cls)
+        .ending_class(end_cls)
+        .swiping_class("transition-none");
+
+    let item_wrapper = if top_center {
+        item_wrapper.items_center()
+    } else {
+        item_wrapper.items_end()
+    };
+
+    item_wrapper.child(
+        view()
+            .test_id("top-tip-item")
+            .pointer_events(PointerEvents::Auto)
+            .min_w(px(if is_desktop { 148.0 } else { 120.0 }))
+            .max_w_full()
+            .min_h(px(40.0))
+            .pl_2p5()
+            .pr(move || px(if show_close_pad() { 8.0 } else { 14.0 }))
+            .py_2()
+            .rounded(px(20.0))
+            .border_curve(BorderCurve::Continuous)
+            .bg(theme::toast_surface)
+            .backdrop_blur(px(20.0))
+            .border_1()
+            .border_color(tone_border)
+            .surface_elevation(Elevation::Toast)
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .on_press(move || dismiss_tap())
+            .child(
+                view()
+                    .size(px(22.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(tone_tint)
+                    .items_center()
+                    .justify_center()
+                    .child(icon_reactive(glyph, 13.0, tone_fg)),
+            )
+            .child(
+                text(move || message_fn())
+                    .flex_shrink_1()
+                    .min_w(px(0.0))
+                    .number_of_lines(3)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::popover_fg),
+            )
+            .child(when(show_close_btn, move || {
+                let dismiss_x = dismiss_btn.clone();
+                button()
+                    .test_id("top-tip-close")
+                    .accessibility_label(SharedString::from("Dismiss notification"))
+                    .on_press(move || dismiss_x())
+                    .size(px(22.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme::transparent)
+                    .hover(|s| s.bg(theme::hover_wash))
+                    .active(|s| s.bg(theme::press_wash))
+                    .child(icon(Icon::Close, 12.0, theme::text_faint))
+            })),
+    )
+}
+
+/// Mounts the compact NSH `ToastStack` sharing the exact capsule design of `store_toast_overlay`.
 pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
     set_interval(Duration::from_millis(50), move || {
         controller.advance();
     });
 
-    let is_phone = computed(|| theme::detect_device_form().is_phone());
+    let form = computed(theme::detect_device_form);
 
     dynamic(move || {
-        let phone = is_phone.get();
-        let placement = if phone {
+        let current = form.get();
+        let top_center = !current.is_desktop();
+        let is_desktop = current.is_desktop();
+        let placement = if top_center {
             Anchor::TopCenter
         } else {
             Anchor::TopRight
@@ -1103,77 +1265,53 @@ pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
             .pointer_events(PointerEvents::BoxNone)
             .px_4()
             .pt(move || {
-                let offset = if phone { 8.0 } else { 12.0 };
+                let offset = if current.is_phone() {
+                    8.0
+                } else if current.is_desktop() {
+                    12.0
+                } else {
+                    10.0
+                };
                 px(safe_area().top.0 + offset)
             })
             .justify_start();
-        let host = if phone {
+        let host = if top_center {
             host.items_center()
         } else {
             host.items_end()
         };
 
-        host
-        .child(
+        host.child(
             toast_stack()
                 .placement(placement)
+                .motion(top_tip_motion())
                 .state(controller.state)
                 .on_cancel(move || controller.dismiss_newest())
-                .w(move || px((window().width.0 - 32.0).clamp(220.0, 320.0)))
+                .pointer_events(PointerEvents::BoxNone)
+                .w(move || {
+                    let cap = if is_desktop { 368.0 } else { 348.0 };
+                    px((window().width.0 - 32.0).clamp(220.0, cap))
+                })
                 .child(each(
                     controller.shown,
                     |(id, _, _)| *id,
                     move |item, _| {
-                        let glyph = move || match item.with(|(_, p, _)| p.kind) {
-                            ToastKind::Connected => Icon::Check,
-                            ToastKind::Warn => Icon::AlertTriangle,
-                            ToastKind::Error => Icon::AlertCircle,
-                            ToastKind::Info => Icon::Info,
-                        };
-                        let tone_fg = move || {
-                            let tone = match item.with(|(_, p, _)| p.kind) {
+                        render_top_tip_card(
+                            top_center,
+                            is_desktop,
+                            move || match item.with(|(_, p, _)| p.kind) {
                                 ToastKind::Connected => Tone::Connected,
                                 ToastKind::Warn => Tone::Warn,
                                 ToastKind::Error => Tone::Error,
                                 ToastKind::Info => Tone::Info,
-                            };
-                            theme::tone_colors(tone).0
-                        };
-                        toast()
-                            .transition_status(move || item.with(|(_, _, s)| *s))
-                            .accessibility_label(move || {
-                                Some(item.with(|(_, p, _)| p.message.clone()))
-                            })
-                            .on_dismiss_request(move || {
+                            },
+                            move || item.with(|(_, p, _)| p.message.clone()),
+                            move || item.with(|(_, _, s)| *s),
+                            move || {
                                 let id = item.with_untracked(|(id, _, _)| *id);
                                 controller.dismiss(id);
-                            })
-                            .w_full()
-                            .min_h(px(34.0))
-                            .px_3()
-                            .py_2()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .rounded(px(radius::INSET))
-                            .bg(theme::popover)
-                            .border_1()
-                            .border_color(theme::border)
-                            .surface_elevation(Elevation::Toast)
-                            .transition_all()
-                            .duration(move || motion::transition_ms(150.0))
-                            .starting_class("opacity-0 -translate-y-2")
-                            .ending_class("opacity-0 scale-95")
-                            .child(icon_reactive(glyph, 14.0, tone_fg))
-                            .child(
-                                text(move || item.with(|(_, p, _)| p.message.clone()))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .number_of_lines(2)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::popover_fg),
-                            )
+                            },
+                        )
                     },
                 )),
         )

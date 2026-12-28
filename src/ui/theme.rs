@@ -253,7 +253,7 @@ pub trait Elevated: Styled + Sized {
             Elevation::Flat => self.shadow_none(),
             Elevation::Popover => self.shadow_lg(),
             Elevation::Modal => self.shadow_2xl(),
-            Elevation::Toast => self.shadow_md(),
+            Elevation::Toast => self.shadow_xl(),
         }
     }
 }
@@ -549,6 +549,23 @@ pub fn tone_border(tone: Tone) -> AdaptiveColor {
         Tone::Relay | Tone::Warn => adaptive(rgba(0x94560040), rgba(0xffb54745)),
         Tone::Error => danger_border(),
         Tone::Info => adaptive(rgba(0x375bc740), rgba(0x7ea8ff45)),
+    }
+}
+
+/// High-contrast frosted floating surface for Top Tips (`Toast` capsules).
+/// Clearly separates from pure `#ffffff` mobile cards in Light mode and `#0c0e12` OLED Dark.
+pub fn toast_surface() -> AdaptiveColor {
+    adaptive(rgba(0xfffffffa), rgba(0x1f242ef2))
+}
+
+/// Crisp semantic rim border for Top Tips (`Toast` capsules).
+pub fn toast_border(tone: Tone) -> AdaptiveColor {
+    match tone {
+        Tone::Neutral => border(),
+        Tone::Connected => adaptive(rgba(0x0d734a54), rgba(0x45d49a66)),
+        Tone::Relay | Tone::Warn => adaptive(rgba(0xb4620066), rgba(0xffb5476b)),
+        Tone::Error => adaptive(rgba(0xbe2b3b6b), rgba(0xff738073)),
+        Tone::Info => adaptive(rgba(0x375bc754), rgba(0x7ea8ff66)),
     }
 }
 
