@@ -47,7 +47,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  NSH_VERSION: v0.11.1
+  NSH_VERSION: v0.11.0
   NSH_HARMONYOS_REPO: huacnlee/nsh-platform-harmonyos
   NSH_HARMONYOS_VERSION: 0.11.0
   NSH_HARMONYOS_REV: 2990a71d01c0099fdd52ffb559c2dec0d861d55f
