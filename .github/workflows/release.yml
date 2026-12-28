@@ -1,0 +1,956 @@
+name: Release
+
+# Multi-platform release pipeline for EasyTier (`nsh-eazytier`):
+# - macOS (arm64): drag-to-Applications .dmg + .app.tar.gz (ad-hoc signed with HIG squircle icon)
+# - Windows (x86_64, arm64): Inno Setup -setup.exe + portable .zip
+# - Linux (x86_64, arm64): .AppImage + .tar.gz
+# - iOS (arm64): unsigned .ipa for free sideloading (SideStore / AltStore / Sideloadly / TrollStore)
+# - Android: arm64-v8a .apk + universal (arm64-v8a + x86_64) .apk
+# - HarmonyOS (arm64): unsigned .hap built via `nsh-platform-harmonyos` 0.11.0 + `wire_ohos_stage.sh` + `ohpm-rs` + `@ohos-rs/arkdown`
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Platform target to package"
+        required: true
+        type: choice
+        default: "all"
+        options:
+          - all
+          - macos-arm64
+          - windows-x86_64
+          - windows-arm64
+          - linux-x86_64
+          - linux-arm64
+          - ios
+          - android
+          - harmonyos
+      tag:
+        description: "Existing tag to publish/update as a GitHub Release (e.g. v0.1.0); leave empty to build workflow artifacts only"
+        required: false
+        type: string
+        default: ""
+      draft:
+        description: "Create the GitHub Release as a draft"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}-${{ inputs.target || 'all' }}
+  cancel-in-progress: false
+
+env:
+  NSH_VERSION: v0.11.1
+  NSH_HARMONYOS_REPO: huacnlee/nsh-platform-harmonyos
+  NSH_HARMONYOS_VERSION: 0.11.0
+  NSH_HARMONYOS_REV: 2990a71d01c0099fdd52ffb559c2dec0d861d55f
+  OHPM_RS_VERSION: 0.7.0
+  ARKDOWN_VERSION: 0.1.9
+  PROTOC_VERSION: "35.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Plan release matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.plan.outputs.ref }}
+      version: ${{ steps.plan.outputs.version }}
+      is_release: ${{ steps.plan.outputs.is_release }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || github.sha }}
+
+      - id: plan
+        env:
+          INPUT_TAG: ${{ inputs.tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
+          INPUT_TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          tag = os.environ.get("INPUT_TAG", "").strip()
+          target_filter = os.environ.get("INPUT_TARGET", "all").strip() or "all"
+          github_sha = os.environ["GITHUB_SHA"]
+
+          if tag:
+              ref = tag
+              version = tag[1:] if tag.startswith("v") else tag
+              is_release = "true"
+          else:
+              ref = github_sha
+              nsh_json = json.loads(pathlib.Path("nsh.json").read_text(encoding="utf-8"))
+              version = str(nsh_json.get("version", "0.1.0")).lstrip("v")
+              is_release = "false"
+
+          all_targets = [
+              {"target": "macos-arm64", "os": "macos-15", "platform": "macos", "arch": "arm64"},
+              {"target": "windows-x86_64", "os": "windows-latest", "platform": "windows", "arch": "x86_64"},
+              {"target": "windows-arm64", "os": "windows-11-arm", "platform": "windows", "arch": "arm64"},
+              {"target": "linux-x86_64", "os": "ubuntu-24.04", "platform": "linux", "arch": "x86_64", "appimage_arch": "x86_64"},
+              {"target": "linux-arm64", "os": "ubuntu-24.04-arm", "platform": "linux", "arch": "arm64", "appimage_arch": "aarch64"},
+              {"target": "ios", "os": "macos-15", "platform": "ios", "arch": "arm64"},
+              {"target": "android", "os": "ubuntu-24.04", "platform": "android", "arch": "multi"},
+              {"target": "harmonyos", "os": "ubuntu-24.04", "platform": "harmonyos", "arch": "arm64"},
+          ]
+
+          if target_filter == "all":
+              selected = all_targets
+          else:
+              selected = [t for t in all_targets if t["target"] == target_filter]
+              if not selected:
+                  raise SystemExit(f"Unknown target filter: {target_filter}")
+
+          out = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with out.open("a", encoding="utf-8") as f:
+              f.write(f"ref={ref}\n")
+              f.write(f"version={version}\n")
+              f.write(f"is_release={is_release}\n")
+              f.write(f"matrix={json.dumps(selected, separators=(',', ':'))}\n")
+
+          print(f"Planned ref={ref} version={version} is_release={is_release} targets={[t['target'] for t in selected]}")
+          PY
+
+  package:
+    name: Package (${{ matrix.target }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Setup protoc (for easytier-proto)
+        uses: arduino/setup-protoc@v3
+        with:
+          version: ${{ env.PROTOC_VERSION }}
+          repo-token: ${{ github.token }}
+
+      - name: Verify protoc
+        shell: bash
+        run: protoc --version
+
+      - name: Sync release version into nsh.json and Cargo manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 > /dev/null 2>&1 && python3 --version > /dev/null 2>&1; then
+            PY=python3
+          else
+            PY=python
+          fi
+          "$PY" - <<'PY'
+          import json, os, pathlib, re
+
+          version = os.environ["VERSION"]
+          nsh_path = pathlib.Path("nsh.json")
+          nsh_data = json.loads(nsh_path.read_text(encoding="utf-8"))
+          current = str(nsh_data.get("version", ""))
+          if current != version:
+              print(f"Syncing manifest version: {current} -> {version}")
+              nsh_data["version"] = version
+              nsh_path.write_text(
+                  json.dumps(nsh_data, ensure_ascii=False, indent=2) + "\n",
+                  encoding="utf-8",
+                  newline="\n",
+              )
+
+              cargo_path = pathlib.Path("Cargo.toml")
+              cargo_text = cargo_path.read_text(encoding="utf-8")
+              updated, count = re.subn(
+                  r'(\[workspace\.package\][^\[]*?^\s*version\s*=\s*")[^"]+(")',
+                  rf'\g<1>{version}\g<2>',
+                  cargo_text,
+                  count=1,
+                  flags=re.MULTILINE | re.DOTALL,
+              )
+              if count != 1:
+                  raise SystemExit("Failed to update [workspace.package] version in Cargo.toml")
+              cargo_path.write_text(updated, encoding="utf-8", newline="\n")
+
+              ws_pkgs = {
+                  "easytier-gui",
+                  "easytier-gui-core",
+              }
+              lock_path = pathlib.Path("Cargo.lock")
+              lock_text = lock_path.read_text(encoding="utf-8")
+              for pkg in ws_pkgs:
+                  lock_text, n = re.subn(
+                      rf'(\[\[package\]\]\r?\nname = "{re.escape(pkg)}"\r?\nversion = ")[^"]+(")',
+                      rf'\g<1>{version}\g<2>',
+                      lock_text,
+                      count=1,
+                  )
+                  if n != 1:
+                      raise SystemExit(f"Failed to update {pkg} version in Cargo.lock")
+              lock_path.write_text(lock_text, encoding="utf-8", newline="\n")
+          else:
+              print(f"Manifest version already matches {version}")
+          PY
+
+      # -----------------------------------------------------------------------
+      # Install NSH CLI (pinned to NSH_VERSION from longbridge/nsh Releases)
+      # -----------------------------------------------------------------------
+      - name: Install NSH CLI (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/install.sh" | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          "$HOME/.nsh/bin/nsh" --version
+
+      - name: Install NSH CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:NSH_VERSION = $env:NSH_VERSION
+          $installer = Join-Path $env:RUNNER_TEMP 'install-nsh.ps1'
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/longbridge/nsh/releases/download/$($env:NSH_VERSION)/install.ps1" -OutFile $installer
+          & $installer
+          $nshBin = Join-Path (Join-Path $env:LOCALAPPDATA 'nsh') 'bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $nshBin
+          & (Join-Path $nshBin 'nsh.exe') --version
+
+      # -----------------------------------------------------------------------
+      # macOS packaging (arm64 -> .dmg + .app.tar.gz)
+      # -----------------------------------------------------------------------
+      - name: Package macOS (${{ matrix.arch }})
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          nsh package . \
+            --target macos \
+            --arch "${{ matrix.arch }}" \
+            --icon assets/icon/icon-macos.png \
+            --sign - \
+            --app-version "${VERSION}" \
+            -o .nsh/out \
+            -v
+
+          APP_PATH=".nsh/out/EasyTier.app"
+          test -d "$APP_PATH"
+          # Reclaim multi-GB runner build target before DMG allocation
+          rm -rf .nsh/rust/target target
+
+          STAGING="$RUNNER_TEMP/dmg-staging"
+          rm -rf "$STAGING"
+          mkdir -p "$STAGING"
+          cp -R "$APP_PATH" "$STAGING/"
+          ln -s /Applications "$STAGING/Applications"
+
+          DMG_SIZE_MB=$(( $(du -sm "$STAGING" | awk '{print $1}') + 128 ))
+          DMG_OUT="release-assets/EasyTier-v${VERSION}-macos-${{ matrix.arch }}.dmg"
+          hdiutil create \
+            -volname "EasyTier" \
+            -srcfolder "$STAGING" \
+            -fs HFS+ \
+            -size "${DMG_SIZE_MB}m" \
+            -ov \
+            -format UDZO \
+            "$DMG_OUT"
+          rm -rf "$STAGING"
+
+          TAR_OUT="release-assets/EasyTier-v${VERSION}-macos-${{ matrix.arch }}.app.tar.gz"
+          tar -C .nsh/out -czf "$TAR_OUT" "EasyTier.app"
+          ls -lh release-assets/
+
+      # -----------------------------------------------------------------------
+      # Windows packaging (x86_64 & arm64 -> -setup.exe + -portable.zip)
+      # -----------------------------------------------------------------------
+      - name: Prepare Windows Inno Setup 6
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Content -Path $env:GITHUB_ENV -Value 'RUST_MIN_STACK=268435456'
+
+          # Ensure Inno Setup 6 (ISCC.exe) so `nsh package --target windows` compiles `EasyTier-setup.exe`
+          $isccCandidates = @(
+            'C:\Program Files (x86)\Inno Setup 6',
+            'C:\Program Files\Inno Setup 6',
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6')
+          )
+          $isccDir = $isccCandidates | Where-Object { Test-Path (Join-Path $_ 'ISCC.exe') } | Select-Object -First 1
+          if (-not $isccDir -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            if (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install innosetup --no-progress -y
+            } else {
+              winget install --id JRSoftware.InnoSetup -e --silent --accept-package-agreements --accept-source-agreements
+            }
+            $isccDir = $isccCandidates | Where-Object { Test-Path (Join-Path $_ 'ISCC.exe') } | Select-Object -First 1
+          }
+          if ($isccDir) {
+            Write-Host "Using Inno Setup directory: $isccDir"
+            Add-Content -Path $env:GITHUB_PATH -Value $isccDir
+          } elseif (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            throw "ISCC.exe (Inno Setup 6) not found after installation"
+          }
+
+      - name: Package Windows (${{ matrix.arch }})
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          nsh package . --target windows --app-version "$($env:VERSION)" -o .nsh/out -v
+
+          $setupSrc = '.nsh\out\EasyTier-setup.exe'
+          $zipSrc = '.nsh\out\EasyTier.zip'
+          if (-not (Test-Path $setupSrc)) { throw "Expected installer missing: $setupSrc" }
+          if (-not (Test-Path $zipSrc)) { throw "Expected portable zip missing: $zipSrc" }
+
+          Copy-Item $setupSrc "release-assets\EasyTier-v$($env:VERSION)-windows-${{ matrix.arch }}-setup.exe"
+          Copy-Item $zipSrc "release-assets\EasyTier-v$($env:VERSION)-windows-${{ matrix.arch }}-portable.zip"
+          Get-ChildItem release-assets
+
+      # -----------------------------------------------------------------------
+      # Linux packaging (x86_64 & arm64 -> .AppImage + .tar.gz)
+      # -----------------------------------------------------------------------
+      - name: Install Linux dependencies & appimagetool
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libclang-dev pkg-config build-essential \
+            libgtk-4-dev \
+            file desktop-file-utils appstream
+
+          APPIMAGETOOL="$RUNNER_TEMP/appimagetool"
+          curl -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.appimage_arch }}.AppImage" \
+            -o "$APPIMAGETOOL"
+          chmod +x "$APPIMAGETOOL"
+          echo "NSH_APPIMAGETOOL=$APPIMAGETOOL" >> "$GITHUB_ENV"
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
+
+      - name: Package Linux (${{ matrix.arch }})
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          nsh package . --target linux --format appimage --app-version "${VERSION}" -o .nsh/out -v
+
+          APPIMAGE_SRC=".nsh/out/EasyTier-${{ matrix.appimage_arch }}.AppImage"
+          TAR_SRC=".nsh/out/EasyTier.tar.gz"
+          test -f "$APPIMAGE_SRC"
+          test -f "$TAR_SRC"
+
+          cp "$APPIMAGE_SRC" "release-assets/EasyTier-v${VERSION}-linux-${{ matrix.arch }}.AppImage"
+          chmod +x "release-assets/EasyTier-v${VERSION}-linux-${{ matrix.arch }}.AppImage"
+          cp "$TAR_SRC" "release-assets/EasyTier-v${VERSION}-linux-${{ matrix.arch }}.tar.gz"
+          ls -lh release-assets/
+
+      # -----------------------------------------------------------------------
+      # iOS packaging (arm64 -> unsigned .ipa for free sideloading)
+      # -----------------------------------------------------------------------
+      - name: Setup iOS Rust target & verify Xcode iPhoneOS SDK
+        if: matrix.platform == 'ios'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-ios
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+          # Warm up CoreSimulator/simdiskimaged so Xcode 16+ `actool` resolves
+          # an iOS runtime cleanly on macos-15 runners (avoids the lazy-mount
+          # race where `actool` fails with "No available simulator runtimes").
+          has_ios_runtime() {
+            xcrun simctl list runtimes 2>/dev/null | grep -i "iOS" | grep -viq "unavailable"
+          }
+          xcrun simctl list runtimes || true
+          if ! has_ios_runtime; then
+            echo "Waiting briefly for CoreSimulator runtimes to finish mounting..."
+            sleep 5
+            xcrun simctl list runtimes || true
+          fi
+          if ! has_ios_runtime; then
+            echo "Downloading iOS simulator platform required by Xcode actool..."
+            xcodebuild -downloadPlatform iOS
+            xcrun simctl list runtimes || true
+          fi
+
+      - name: Package iOS unsigned IPA (${{ matrix.arch }})
+        if: matrix.platform == 'ios'
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          # Without --sign / --profile, `nsh package --target ios` compiles the
+          # release aarch64-apple-ios device binary, Info.plist, and Assets.car
+          # into an unsigned `.app` bundle with zero Apple Developer secrets.
+          nsh package . --target ios --app-version "${VERSION}" -o .nsh/out -v
+
+          APP_PATH=".nsh/out/EasyTier.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/Info.plist"
+
+          # Verify Info.plist & Mach-O device binary (arm64 + PLATFORM_IOS, not simulator)
+          plutil -lint "$APP_PATH/Info.plist"
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")"
+          BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          echo "Verified bundle: id=${BUNDLE_ID} version=${BUNDLE_VER} executable=${EXEC_NAME}"
+          test -x "$APP_PATH/$EXEC_NAME"
+          file "$APP_PATH/$EXEC_NAME"
+          lipo -info "$APP_PATH/$EXEC_NAME" | grep -q "arm64"
+          OTOOL_OUT="$(otool -l "$APP_PATH/$EXEC_NAME")"
+          echo "$OTOOL_OUT" | grep -A6 -E "LC_BUILD_VERSION|LC_VERSION_MIN" || true
+          if ! grep -Eq "platform (2|IOS)($|[[:space:]])" <<< "$OTOOL_OUT"; then
+            echo "::error::Expected iOS device Mach-O (PLATFORM_IOS / platform 2), got non-device binary"
+            exit 1
+          fi
+
+          # Reclaim multi-GB runner build target before IPA staging
+          rm -rf .nsh/rust/target target/aarch64-apple-ios target/debug
+
+          # Pack standard `Payload/EasyTier.app` unsigned .ipa (zero __MACOSX forks)
+          STAGING="$RUNNER_TEMP/ipa-staging"
+          rm -rf "$STAGING"
+          mkdir -p "$STAGING/Payload"
+          ditto "$APP_PATH" "$STAGING/Payload/EasyTier.app"
+
+          IPA_OUT="release-assets/EasyTier-v${VERSION}-ios-${{ matrix.arch }}-unsigned.ipa"
+          rm -f "$IPA_OUT"
+          ditto -c -k --norsrc --keepParent "$STAGING/Payload" "$IPA_OUT"
+          rm -rf "$STAGING"
+
+          test -s "$IPA_OUT"
+          IPA_LISTING="$(unzip -l "$IPA_OUT")"
+          echo "$IPA_LISTING"
+          grep -Fq "Payload/EasyTier.app/Info.plist" <<< "$IPA_LISTING"
+          grep -Fq "Payload/EasyTier.app/${EXEC_NAME}" <<< "$IPA_LISTING"
+          ls -lh release-assets/
+
+      # -----------------------------------------------------------------------
+      # Android packaging (arm64-v8a .apk + arm64-v8a,x86_64 universal .apk)
+      # -----------------------------------------------------------------------
+      - name: Install host libraries for Android packaging
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libclang-dev pkg-config build-essential \
+            libgtk-4-dev
+
+      - name: Setup Java 17 (for Android SDK build tools)
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK, NDK, Rust targets & NSH Android runtime
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(ls "$SDK"/cmdline-tools/latest/bin/sdkmanager* 2>/dev/null | head -n 1 || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "::error::Android sdkmanager not found under $SDK"
+            exit 1
+          fi
+
+          # Ensure API 35 platform & build-tools (35.0.0+)
+          if [[ ! -f "$SDK/platforms/android-35/android.jar" ]]; then
+            yes | "$SDKMANAGER" "platforms;android-35" > /dev/null || true
+          fi
+          if ! ls "$SDK"/build-tools/35.*/d8 > /dev/null 2>&1; then
+            yes | "$SDKMANAGER" "build-tools;35.0.0" > /dev/null || true
+          fi
+
+          # Find newest valid NDK carrying linux-x86_64 clang++; install r27 if missing
+          find_valid_ndk() {
+            local candidate
+            for candidate in $(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V -r); do
+              if [[ -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++" ]]; then
+                echo "$candidate"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          NDK="$(find_valid_ndk || true)"
+          if [[ -z "$NDK" ]]; then
+            yes | "$SDKMANAGER" "ndk;27.2.12479018" > /dev/null || true
+            NDK="$(find_valid_ndk)"
+          fi
+          echo "Using ANDROID_NDK_HOME=$NDK"
+
+          NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "ANDROID_NDK_HOME=$NDK"
+            echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang++"
+            echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar"
+            echo "CC_x86_64_linux_android=$NDK_BIN/x86_64-linux-android26-clang"
+            echo "CXX_x86_64_linux_android=$NDK_BIN/x86_64-linux-android26-clang++"
+            echo "AR_x86_64_linux_android=$NDK_BIN/llvm-ar"
+          } >> "$GITHUB_ENV"
+
+          rustup target add aarch64-linux-android x86_64-linux-android
+          nsh component add android
+
+      - name: Package Android APKs (arm64-v8a & universal)
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          # 1. arm64-v8a APK (recommended for modern Android phones/tablets)
+          nsh package . --target android --abi arm64-v8a --app-version "${VERSION}" -o .nsh/out-arm64 -v
+          cp ".nsh/out-arm64/EasyTier.apk" "release-assets/EasyTier-v${VERSION}-android-arm64-v8a.apk"
+
+          # 2. Universal APK (arm64-v8a + x86_64 for phones, tablets, Chromebooks & emulators)
+          nsh package . --target android --abi arm64-v8a,x86_64 --app-version "${VERSION}" -o .nsh/out-universal -v
+          cp ".nsh/out-universal/EasyTier.apk" "release-assets/EasyTier-v${VERSION}-android-universal.apk"
+
+          ls -lh release-assets/
+
+      # -----------------------------------------------------------------------
+      # HarmonyOS packaging (arm64 .hap via nsh-platform-harmonyos 0.11.0 + wire_ohos_stage.sh + ohpm-rs + @ohos-rs/arkdown)
+      # -----------------------------------------------------------------------
+      - name: Install host libraries for HarmonyOS packaging
+        if: matrix.platform == 'harmonyos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libclang-dev pkg-config build-essential \
+            libgtk-4-dev libgl1
+
+      - name: Setup HarmonyOS 26.0.0.821 SDK (complete openharmony + hms)
+        if: matrix.platform == 'harmonyos'
+        id: setup-harmonyos-sdk
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: "26.0.0.821"
+          cache: true
+
+      - name: Setup Node.js 22 (for @ohos-rs/arkdown)
+        if: matrix.platform == 'harmonyos'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore cached nsh-platform-harmonyos CLI binary
+        if: matrix.platform == 'harmonyos'
+        id: cache-nsh-harmonyos
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/nsh-platform-harmonyos
+          key: nsh-platform-harmonyos-${{ env.NSH_HARMONYOS_VERSION }}-${{ env.NSH_HARMONYOS_REV }}-linux-x64
+
+      - name: Setup HarmonyOS toolchain, nsh-platform-harmonyos, ohpm-rs & @ohos-rs/arkdown
+        if: matrix.platform == 'harmonyos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${HOS_SDK_HOME:-}"
+          test -d "$HOS_SDK_HOME/default/hms/ets"
+          test -d "$HOS_SDK_HOME/default/openharmony/ets"
+          test -x "$HOS_SDK_HOME/default/openharmony/toolchains/restool"
+
+          SDK_LIB_DIRS=""
+          for d in \
+            "$HOS_SDK_HOME/default/openharmony/previewer/common/bin" \
+            "$HOS_SDK_HOME/default/hms/toolchains/lib" \
+            "$HOS_SDK_HOME/default/openharmony/toolchains/lib"; do
+            if [[ -d "$d" ]]; then
+              SDK_LIB_DIRS="${SDK_LIB_DIRS:+$SDK_LIB_DIRS:}$d"
+            fi
+          done
+          while IFS= read -r lz4_so; do
+            [[ -n "$lz4_so" ]] || continue
+            lz4_dir="$(dirname "$lz4_so")"
+            case ":$SDK_LIB_DIRS:" in
+              *":$lz4_dir:"*) ;;
+              *) SDK_LIB_DIRS="${SDK_LIB_DIRS:+$SDK_LIB_DIRS:}$lz4_dir" ;;
+            esac
+          done < <(find "$HOS_SDK_HOME" -name 'liblz4_shared.so' 2>/dev/null || true)
+
+          # Fail fast if restool's HMS image transcoder still has unresolved .so deps before the Rust build.
+          TRANSCODER="$HOS_SDK_HOME/default/hms/toolchains/lib/libimage_transcoder_shared.so"
+          if [[ -f "$TRANSCODER" ]]; then
+            LDD_OUT="$(LD_LIBRARY_PATH="${SDK_LIB_DIRS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$TRANSCODER")"
+            echo "$LDD_OUT"
+            if grep -q "not found" <<< "$LDD_OUT"; then
+              echo "::error::Unresolved shared library dependency for libimage_transcoder_shared.so"
+              exit 1
+            fi
+          fi
+
+          # Checkout pinned nsh-platform-harmonyos 0.11.0 source so both the CLI binary and
+          # runner's `[patch.crates-io]` backend source resolve identically via NSH_HARMONYOS_SOURCE.
+          HM_SRC="$RUNNER_TEMP/nsh-platform-harmonyos"
+          rm -rf "$HM_SRC"
+          git init "$HM_SRC"
+          git -C "$HM_SRC" remote add origin "https://github.com/${NSH_HARMONYOS_REPO}.git"
+          git -C "$HM_SRC" fetch --depth 1 origin "${NSH_HARMONYOS_REV}"
+          git -C "$HM_SRC" checkout --detach FETCH_HEAD
+
+          {
+            echo "DEVECO_SDK_HOME=$HOS_SDK_HOME"
+            echo "OHOS_BASE_SDK_HOME=$HOS_SDK_HOME/default/openharmony"
+            echo "OHOS_SDK_HOME=$HOS_SDK_HOME"
+            echo "OHOS_NDK_HOME=$HOS_SDK_HOME/default/openharmony"
+            echo "HARMONYOS_RESTOOL_LD_LIBRARY_PATH=$SDK_LIB_DIRS"
+            echo "NSH_HARMONYOS_SOURCE=$HM_SRC"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_ohos=--target=aarch64-linux-ohos --sysroot=$HOS_SDK_HOME/default/openharmony/native/sysroot -D__MUSL__"
+          } >> "$GITHUB_ENV"
+
+          rustup target add aarch64-unknown-linux-ohos
+
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if [[ ! -x "$HOME/.cargo/bin/nsh-platform-harmonyos" ]]; then
+            cargo install --path "$HM_SRC" --locked --force
+          fi
+          "$HOME/.cargo/bin/nsh-platform-harmonyos" --version
+
+          # Install prebuilt ohpm-rs binary (dependency installer for oh-package.json5)
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL \
+            "https://github.com/harmony-contrib/ohpm-rs/releases/download/ohpm-cli-v${OHPM_RS_VERSION}/ohpm-cli-v${OHPM_RS_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin" ohpm-rs
+          chmod +x "$HOME/.local/bin/ohpm-rs"
+          "$HOME/.local/bin/ohpm-rs" --version
+
+          # Install @ohos-rs/arkdown (Rust-based OpenHarmony/HarmonyOS HAP packager)
+          node --version
+          npm install -g "@ohos-rs/arkdown@${ARKDOWN_VERSION}"
+          arkdown --version
+
+      - name: Save nsh-platform-harmonyos CLI binary cache
+        if: matrix.platform == 'harmonyos' && steps.cache-nsh-harmonyos.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/nsh-platform-harmonyos
+          key: nsh-platform-harmonyos-${{ env.NSH_HARMONYOS_VERSION }}-${{ env.NSH_HARMONYOS_REV }}-linux-x64
+
+      - name: Package HarmonyOS HAP (arm64)
+        if: matrix.platform == 'harmonyos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          # 1. Generate the HarmonyOS project + compile libnsh_platform_harmonyos.so (arm64)
+          PROJ_DIR=".nsh/out-harmonyos"
+          rm -rf "$PROJ_DIR"
+          nsh package . --target harmonyos --runtime-os harmonyos --arch arm64 --no-hap -o "$PROJ_DIR" -v
+
+          # Fail fast if Cargo linked two copies of `nsh-platform-harmonyos` into the runner cdylib
+          # (which splits thread_local SESSION_BINDER across instances and causes a startup white screen).
+          NSH_HM_COUNT="$(grep -c '^name = "nsh-platform-harmonyos"$' .nsh/harmonyos/runner/Cargo.lock || true)"
+          echo "Resolved nsh-platform-harmonyos packages in runner Cargo.lock: ${NSH_HM_COUNT}"
+          if [[ "$NSH_HM_COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly 1 nsh-platform-harmonyos package in .nsh/harmonyos/runner/Cargo.lock, found ${NSH_HM_COUNT}"
+            exit 1
+          fi
+
+          # Verify EasyTier C-ABI FFI symbols stay exported from libnsh_platform_harmonyos.so
+          # so the `:vpn` process N-API shim can dlopen/dlsym them at runtime.
+          CORE_SO="$PROJ_DIR/entry/libs/arm64-v8a/libnsh_platform_harmonyos.so"
+          test -f "$CORE_SO"
+          if ! readelf -Ws "$CORE_SO" | grep -q 'easytier_gui_start_instance'; then
+            echo "::error::Expected exported symbol easytier_gui_start_instance in $CORE_SO"
+            exit 1
+          fi
+
+          # 2. Compile pure-C11 libeasytier_vpn_napi.so, stage ArkTS VPN/Host modules & splash resources,
+          #    and wire oh-package.json5, build-profile.json5, module.json5, and Index.ets.
+          SKIP_OHPM=1 bash platform/harmonyos/scripts/wire_ohos_stage.sh "$PROJ_DIR"
+
+          # 2b. Verify generated & wired HarmonyOS manifest, layered icon, VPN extension ability,
+          #     N-API shim, themed launch screen, and edge-to-edge EntryAbility.
+          python3 - "$PROJ_DIR" "$VERSION" <<'PY'
+          import json, pathlib, sys
+
+          proj = pathlib.Path(sys.argv[1])
+          expected_version = sys.argv[2]
+
+          app_media = proj / "AppScope/resources/base/media"
+          for name in (
+              "layered_image.json",
+              "app_icon_background.png",
+              "app_icon_foreground.png",
+              "start_window_icon.png",
+          ):
+              assert (app_media / name).is_file(), f"missing AppScope media asset: {name}"
+          assert not (app_media / "app_icon.svg").exists(), "legacy app_icon.svg should not be staged"
+
+          layered = json.loads((app_media / "layered_image.json").read_text(encoding="utf-8"))
+          assert layered.get("layered-image") == {
+              "background": "$media:app_icon_background",
+              "foreground": "$media:app_icon_foreground",
+          }, f"unexpected layered_image.json: {layered}"
+
+          app_cfg = json.loads((proj / "AppScope/app.json5").read_text(encoding="utf-8"))["app"]
+          assert app_cfg.get("bundleName") == "com.eazytier.eazytier", (
+              f"unexpected app.bundleName: {app_cfg.get('bundleName')}"
+          )
+          assert app_cfg.get("icon") == "$media:layered_image", f"unexpected app.icon: {app_cfg.get('icon')}"
+          assert app_cfg.get("versionName") == expected_version, (
+              f"unexpected app.versionName: {app_cfg.get('versionName')} != {expected_version}"
+          )
+
+          mod_cfg = json.loads((proj / "entry/src/main/module.json5").read_text(encoding="utf-8"))["module"]
+          abilities = mod_cfg.get("abilities", [])
+          entry_ability = next((a for a in abilities if a.get("name") == "EntryAbility"), None)
+          assert entry_ability is not None, "EntryAbility missing from module.json5"
+          assert entry_ability.get("icon") == "$media:layered_image", (
+              f"unexpected EntryAbility icon: {entry_ability.get('icon')}"
+          )
+          assert entry_ability.get("startWindowIcon") == "$media:start_window_icon", (
+              f"unexpected EntryAbility startWindowIcon: {entry_ability.get('startWindowIcon')}"
+          )
+          assert entry_ability.get("startWindowBackground") == "$color:start_window_background", (
+              f"unexpected EntryAbility startWindowBackground: {entry_ability.get('startWindowBackground')}"
+          )
+          assert "dataTransfer" in entry_ability.get("backgroundModes", []), (
+              f"EntryAbility missing dataTransfer backgroundMode: {entry_ability.get('backgroundModes')}"
+          )
+
+          ext_abilities = mod_cfg.get("extensionAbilities", [])
+          vpn_ext = next((e for e in ext_abilities if e.get("name") == "EasyTierVpnExtensionAbility"), None)
+          assert vpn_ext is not None and vpn_ext.get("type") == "vpn", (
+              f"EasyTierVpnExtensionAbility missing or invalid in module.json5: {ext_abilities}"
+          )
+
+          for rel in (
+              "entry/libs/arm64-v8a/libnsh_platform_harmonyos.so",
+              "entry/libs/arm64-v8a/libeasytier_vpn_napi.so",
+              "entry/src/main/ets/vpnability/EasyTierVpnExtensionAbility.ets",
+              "entry/src/main/ets/vpnability/VpnContinuousTask.ets",
+              "entry/src/main/ets/providers/EasyTierHostProvider.ets",
+              "entry/src/main/resources/base/media/start_window_icon.png",
+              "entry/src/main/resources/base/element/color.json",
+              "entry/src/main/resources/dark/element/color.json",
+          ):
+              assert (proj / rel).is_file(), f"missing HarmonyOS staged artifact: {rel}"
+
+          pkg_cfg = json.loads((proj / "entry/oh-package.json5").read_text(encoding="utf-8"))
+          assert "libeasytier_vpn_napi.so" in pkg_cfg.get("dependencies", {}), (
+              f"entry/oh-package.json5 missing libeasytier_vpn_napi.so: {pkg_cfg}"
+          )
+          bp_cfg = json.loads((proj / "entry/build-profile.json5").read_text(encoding="utf-8"))
+          rt_pkgs = (
+              bp_cfg.get("buildOption", {})
+              .get("arkOptions", {})
+              .get("runtimeOnly", {})
+              .get("packages", [])
+          )
+          assert "libeasytier_vpn_napi.so" in rt_pkgs, (
+              f"entry/build-profile.json5 missing runtimeOnly libeasytier_vpn_napi.so: {bp_cfg}"
+          )
+
+          idx_src = (proj / "entry/src/main/ets/pages/Index.ets").read_text(encoding="utf-8")
+          assert "attachEasyTierHostBridge" in idx_src, "Index.ets missing attachEasyTierHostBridge"
+
+          ea_src = (proj / "entry/src/main/ets/entryability/EntryAbility.ets").read_text(encoding="utf-8")
+          assert "setWindowLayoutFullScreen" in ea_src, "EntryAbility.ets missing setWindowLayoutFullScreen"
+
+          print("Verified HarmonyOS project metadata, layered icon, VPN extension, N-API shim, launch screen, and EntryAbility")
+          PY
+
+          # 3. Install OHPM workspace/module dependencies via ohpm-rs
+          (cd "$PROJ_DIR" && ohpm-rs install --all)
+
+          # 4. Build & pack unsigned HAP via @ohos-rs/arkdown (no signing required in CI)
+          LD_LIBRARY_PATH="${HARMONYOS_RESTOOL_LD_LIBRARY_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            arkdown build --project "$PROJ_DIR" --target hap --mode release --clearScreen false
+
+          # 5. Collect packaged unsigned HAP
+          HAP_OUT_DIR="$PROJ_DIR/entry/build/default/outputs/default"
+          if [[ -f "$HAP_OUT_DIR/entry-default-unsigned.hap" ]]; then
+            HAP_SRC="$HAP_OUT_DIR/entry-default-unsigned.hap"
+          else
+            HAP_SRC="$(find "$PROJ_DIR/entry/build" -name '*.hap' | head -n 1 || true)"
+          fi
+          if [[ -z "${HAP_SRC:-}" || ! -f "$HAP_SRC" ]]; then
+            echo "::error::arkdown did not produce a .hap artifact under $PROJ_DIR/entry/build"
+            find "$PROJ_DIR/entry/build" -maxdepth 5 || true
+            exit 1
+          fi
+          cp "$HAP_SRC" "release-assets/EasyTier-v${VERSION}-harmonyos-arm64.hap"
+          ls -lh release-assets/
+
+      # -----------------------------------------------------------------------
+      # Upload packaged artifacts for this platform
+      # -----------------------------------------------------------------------
+      - name: Upload packaged artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [plan, package]
+    if: ${{ needs.plan.outputs.is_release == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum * > ../SHA256SUMS.txt
+          )
+          mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.ref }}
+          name: EasyTier ${{ needs.plan.outputs.ref }}
+          draft: ${{ inputs.draft == true }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+          body: |
+            ### Platform Install Notes
+
+            - **macOS (`EasyTier-v${{ needs.plan.outputs.version }}-macos-arm64.dmg` / `.app.tar.gz`)**: Ad-hoc signed Apple Silicon (`arm64`) app bundle. If Gatekeeper blocks first launch, allow it in **System Settings → Privacy & Security** or run `xattr -dr com.apple.quarantine /Applications/EasyTier.app`.
+            - **iOS (`EasyTier-v${{ needs.plan.outputs.version }}-ios-arm64-unsigned.ipa`)**: Unsigned build requiring zero Apple Developer secrets. Install for free using **[SideStore](https://sidestore.io/)**, **[AltStore](https://altstore.io/)**, **[Sideloadly](https://sideloadly.io/)**, or **[TrollStore](https://github.com/opa334/TrollStore)** (note: system `NEPacketTunnelProvider` VPN tunnels require signing with a NetworkExtension provisioning profile).
+            - **HarmonyOS (`EasyTier-v${{ needs.plan.outputs.version }}-harmonyos-arm64.hap`)**: Unsigned `.hap` bundling `EasyTierVpnExtensionAbility` and `libeasytier_vpn_napi.so` — sign locally with DevEco Studio to install on real HarmonyOS devices.
+            - **Integrity**: Verify downloads against `SHA256SUMS.txt`.
+
+      - name: Generate and upload latest.json update manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.ref }}
+          REPO: ${{ github.repository }}
+          IS_DRAFT: ${{ inputs.draft == true }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, subprocess
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          is_draft = os.environ.get("IS_DRAFT", "").lower() == "true"
+
+          try:
+              raw = subprocess.check_output(
+                  [
+                      "gh",
+                      "release",
+                      "view",
+                      tag,
+                      "--repo",
+                      repo,
+                      "--json",
+                      "tagName,name,body,url,isDraft,isPrerelease,publishedAt,assets",
+                  ],
+                  text=True,
+              )
+              data = json.loads(raw)
+              assets = [
+                  {
+                      "name": a["name"],
+                      "browser_download_url": a["url"],
+                      "size": int(a.get("size", 0)),
+                  }
+                  for a in data.get("assets", [])
+                  if a.get("name") and a["name"] != "latest.json"
+              ]
+              release = {
+                  "tag_name": data.get("tagName") or tag,
+                  "name": data.get("name") or f"EasyTier {tag}",
+                  "body": data.get("body") or "",
+                  "html_url": data.get("url") or f"https://github.com/{repo}/releases/tag/{tag}",
+                  "draft": bool(data.get("isDraft", is_draft)),
+                  "prerelease": bool(data.get("isPrerelease", False)),
+                  "published_at": data.get("publishedAt") or None,
+                  "assets": assets,
+              }
+          except Exception as exc:
+              print(f"Warning: falling back to local release-assets for latest.json: {exc}")
+              assets_dir = pathlib.Path("release-assets")
+              assets = [
+                  {
+                      "name": entry.name,
+                      "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{entry.name}",
+                      "size": entry.stat().st_size,
+                  }
+                  for entry in sorted(assets_dir.iterdir())
+                  if entry.is_file() and entry.name != "latest.json"
+              ]
+              release = {
+                  "tag_name": tag,
+                  "name": f"EasyTier {tag}",
+                  "body": "",
+                  "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+                  "draft": is_draft,
+                  "prerelease": "-" in tag.lstrip("vV"),
+                  "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "assets": assets,
+              }
+
+          pathlib.Path("latest.json").write_text(
+              json.dumps(release, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          cat latest.json
+          gh release upload "${TAG}" latest.json --repo "${REPO}" --clobber
