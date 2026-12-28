@@ -17,16 +17,16 @@
 //!     JSON Event Timeline (`each(...)` fine-grained reactive rows, zero snapshot freezes).
 
 use easytier_gui_core::{EventSeverity, Language, LogLevel, LogSource, generate_toml};
-use nsh_base::editor as code_editor;
+use nsh_base::{ButtonElement, button, editor as code_editor};
 use nsh_core::prelude::*;
 
 use crate::state::{AppStore, DiagnosticsSubTab, NavTab, ToastKind};
 use crate::ui::theme::{self, DeviceForm, Tone, font_size, mono_font, radius, space};
 use crate::ui::{
     ButtonKind, ButtonSize, Icon, SegmentOption, alert_banner, app_button, app_button_icon,
-    app_button_loading, app_input, card, empty_state_v3, filter_chip, hairline, inset_panel,
-    loading_spinner, meta_chip, mobile_card, section_head, segmented_control, status_dot,
-    status_pill,
+    app_button_loading, app_input, card, empty_state_v3, filter_chip, hairline, icon_reactive,
+    inset_panel, loading_spinner, meta_chip, mobile_card, motion, section_head, segmented_control,
+    status_dot, status_pill,
 };
 
 /// Renders Tab 3 (`工具` / `网络工具`): pure Network Tools workspace across Desktop, Pad, and Phone.
@@ -142,9 +142,10 @@ pub fn diagnostics_page(store: AppStore, form: DeviceForm) -> AnyElement {
 /// Shared Live Logs & Event Stream panel hosted inside `设置 -> 日志与诊断` (Desktop Preferences,
 /// Pad Settings, and Phone `运行日志与事件` Level-2 sub-page).
 ///
-/// - On **Phone**: stacks `运行日志` and `事件流` cleanly with section headers (zero `segmented_control`
-///   tabs anywhere in Phone Settings L1 or L2!).
-/// - On **Desktop / Pad**: compact 2-pill sub-view switcher (`运行日志` / `事件流`) + quick actions.
+/// - On **Phone**: stacks bounded `运行日志` and `事件流` sections cleanly with live recording status
+///   pills (zero `segmented_control` tabs anywhere in Phone Settings L1 or L2!).
+/// - On **Desktop / Pad**: clean 2-row header (`运行日志` / `事件流` switcher + live status pill on
+///   Row 1, dedicated wrapping action toolbar on Row 2) so tabs and buttons never crowd or clip.
 pub fn logs_and_events_panel(store: AppStore, form: DeviceForm) -> View {
     let is_phone = form == DeviceForm::Phone;
 
@@ -159,7 +160,7 @@ pub fn logs_and_events_panel(store: AppStore, form: DeviceForm) -> View {
                     .gap(px(8.0))
                     .child(section_head(
                         move || SharedString::from(store.t("diag.tab.logs")),
-                        None,
+                        Some(log_recording_status_pill(store).into_element()),
                     ))
                     .child(logs_tab(store, form)),
             )
@@ -169,7 +170,7 @@ pub fn logs_and_events_panel(store: AppStore, form: DeviceForm) -> View {
                     .gap(px(8.0))
                     .child(section_head(
                         move || SharedString::from(store.t("diag.tab.events")),
-                        None,
+                        Some(events_count_pill(store).into_element()),
                     ))
                     .child(events_tab(store, form)),
             );
@@ -199,10 +200,16 @@ pub fn logs_and_events_panel(store: AppStore, form: DeviceForm) -> View {
     )
     .test_id("settings-logs-switcher");
 
+    let header_status = when(
+        move || store.diag_sub_tab.get() == DiagnosticsSubTab::Events,
+        move || events_count_pill(store),
+    )
+    .otherwise(move || log_recording_status_pill(store));
+
     view()
         .test_id("settings-logs-events-panel")
         .w_full()
-        .gap(px(14.0))
+        .gap(px(12.0))
         .child(
             view()
                 .w_full()
@@ -212,11 +219,12 @@ pub fn logs_and_events_panel(store: AppStore, form: DeviceForm) -> View {
                 .justify_between()
                 .gap(px(10.0))
                 .child(switcher)
-                .child(when(
-                    move || store.diag_sub_tab.get() != DiagnosticsSubTab::Events,
-                    move || logs_quick_actions(store),
-                )),
+                .child(header_status),
         )
+        .child(when(
+            move || store.diag_sub_tab.get() != DiagnosticsSubTab::Events,
+            move || logs_quick_actions(store),
+        ))
         .child(
             when(
                 move || store.diag_sub_tab.get() == DiagnosticsSubTab::Events,
@@ -230,32 +238,182 @@ fn diag_surface(form: DeviceForm) -> View {
     if form == DeviceForm::Phone {
         mobile_card()
     } else {
-        card()
+        card().overflow_hidden()
     }
 }
 
-fn logs_quick_actions(store: AppStore) -> View {
-    view()
+fn log_recording_status_pill(store: AppStore) -> View {
+    status_pill(
+        move || {
+            if store.log_paused.get() {
+                Tone::Warn
+            } else {
+                Tone::Connected
+            }
+        },
+        move || {
+            let is_zh = store.language() == Language::ZhCn;
+            if store.log_paused.get() {
+                let pending = store.log_paused_pending.get();
+                SharedString::from(if pending > 0 {
+                    if is_zh {
+                        format!("已暂停 · +{pending}")
+                    } else {
+                        format!("Paused · +{pending}")
+                    }
+                } else if is_zh {
+                    "已暂停".to_string()
+                } else {
+                    "Paused".to_string()
+                })
+            } else {
+                SharedString::from(if is_zh { "记录中" } else { "Recording" })
+            }
+        },
+        true,
+    )
+    .test_id("logs-recording-status")
+}
+
+fn events_count_pill(store: AppStore) -> View {
+    status_pill(
+        Tone::Neutral,
+        move || {
+            let count = store
+                .selected_id
+                .get()
+                .and_then(|id| store.running_info(id))
+                .map(|i| i.events.len())
+                .unwrap_or(0);
+            let is_zh = store.language() == Language::ZhCn;
+            SharedString::from(if is_zh {
+                format!("{count} 条事件")
+            } else {
+                format!("{count} events")
+            })
+        },
+        false,
+    )
+    .test_id("events-count-pill")
+}
+
+fn log_pause_toggle_button(store: AppStore) -> ButtonElement {
+    let is_paused = computed(move || store.log_paused.get());
+
+    button()
+        .test_id("logs-pause-toggle")
+        .selected(move || is_paused.get())
+        .on_press(move || store.toggle_log_paused())
+        .hit_slop(move || {
+            if theme::detect_device_form().is_touch() {
+                EdgeInsets::all(px(6.0))
+            } else {
+                EdgeInsets::default()
+            }
+        })
+        .min_h(move || {
+            px(if theme::detect_device_form().is_desktop() {
+                24.0
+            } else {
+                32.0
+            })
+        })
+        .px(move || {
+            px(if theme::detect_device_form().is_desktop() {
+                9.0
+            } else {
+                12.0
+            })
+        })
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_curve(BorderCurve::Continuous)
+        .bg(move || {
+            if is_paused.get() {
+                theme::primary()
+            } else {
+                theme::surface_raised()
+            }
+        })
+        .border_color(move || {
+            if is_paused.get() {
+                theme::primary_border()
+            } else {
+                theme::border()
+            }
+        })
+        .hover(|s| s.opacity(0.92))
+        .active(|s| s.opacity(0.86).scale(motion::press_scale))
+        .transition_all()
+        .duration(move || motion::transition_ms(150.0))
+        .focus_visible(theme::focus_ring)
         .flex_row()
-        .flex_wrap()
         .items_center()
-        .gap(px(6.0))
-        .child(app_button_icon(
-            ButtonKind::Default,
-            ButtonSize::Sm,
-            Icon::Pause,
+        .justify_center()
+        .gap(move || {
+            px(if theme::detect_device_form().is_desktop() {
+                5.0
+            } else {
+                6.0
+            })
+        })
+        .flex_shrink_0()
+        .child(icon_reactive(
             move || {
+                if is_paused.get() {
+                    Icon::Play
+                } else {
+                    Icon::Pause
+                }
+            },
+            13.5,
+            move || {
+                if is_paused.get() {
+                    theme::primary_fg()
+                } else {
+                    theme::fg()
+                }
+            },
+        ))
+        .child(
+            text(move || {
                 let is_zh = store.language() == Language::ZhCn;
-                SharedString::from(if store.log_paused.get() {
-                    if is_zh { "恢复跟随" } else { "Resume" }
+                SharedString::from(if is_paused.get() {
+                    if is_zh { "继续记录" } else { "Resume" }
                 } else if is_zh {
                     "暂停"
                 } else {
                     "Pause"
                 })
-            },
-            move || store.log_paused.update(|p| *p = !*p),
-        ))
+            })
+            .number_of_lines(1)
+            .text_size(move || {
+                px(if theme::detect_device_form().is_desktop() {
+                    12.0
+                } else {
+                    13.0
+                })
+            })
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || {
+                if is_paused.get() {
+                    theme::primary_fg()
+                } else {
+                    theme::fg()
+                }
+            }),
+        )
+}
+
+fn logs_quick_actions(store: AppStore) -> View {
+    view()
+        .test_id("logs-quick-actions")
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(log_pause_toggle_button(store))
         .child(when(
             move || os().is_desktop(),
             move || {
@@ -279,20 +437,26 @@ fn logs_quick_actions(store: AppStore) -> View {
             )
             .test_id("diag-copy-log-path"),
         )
-        .child(app_button_icon(
-            ButtonKind::Default,
-            ButtonSize::Sm,
-            Icon::Download,
-            move || SharedString::from(store.t("action.export_diag")),
-            move || export_diag_bundle(store),
-        ))
-        .child(app_button_icon(
-            ButtonKind::Ghost,
-            ButtonSize::Sm,
-            Icon::Trash,
-            move || SharedString::from(store.t("action.clear_logs")),
-            move || store.clear_logs(),
-        ))
+        .child(
+            app_button_icon(
+                ButtonKind::Default,
+                ButtonSize::Sm,
+                Icon::Download,
+                move || SharedString::from(store.t("action.export_diag")),
+                move || export_diag_bundle(store),
+            )
+            .test_id("diag-export-bundle"),
+        )
+        .child(
+            app_button_icon(
+                ButtonKind::Ghost,
+                ButtonSize::Sm,
+                Icon::Trash,
+                move || SharedString::from(store.t("action.clear_logs")),
+                move || store.clear_logs(),
+            )
+            .test_id("diag-clear-logs"),
+        )
 }
 
 fn export_diag_bundle(store: AppStore) {
@@ -426,107 +590,146 @@ fn events_tab(store: AppStore, form: DeviceForm) -> AnyElement {
         ))
     })
     .otherwise(move || {
-        diag_surface(form)
-            .p(px(12.0))
-            .gap(px(6.0))
-            .child(each(
-                move || reversed_events.get(),
-                |ev| ev.id,
-                move |ev_sig, _| {
-                    let ev_id = ev_sig.with_untracked(|ev| ev.id);
-                    let tone = move || {
-                        ev_sig.with(|ev| match ev.kind.severity() {
-                            EventSeverity::Success => Tone::Connected,
-                            EventSeverity::Info => Tone::Info,
-                            EventSeverity::Warn => Tone::Warn,
-                            EventSeverity::Error => Tone::Error,
-                        })
-                    };
+        let viewport_max_h = match form {
+            DeviceForm::Phone => 260.0,
+            DeviceForm::Desktop => 320.0,
+            DeviceForm::Pad { .. } => 380.0,
+        };
+        let header = view()
+            .w_full()
+            .px(px(12.0))
+            .py(px(7.0))
+            .bg(theme::surface_inset)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                text(move || {
+                    let count = reversed_events.with(|v| v.len());
+                    if store.language() == Language::ZhCn {
+                        format!("最新在前 · 共 {count} 条事件（点击展开 JSON）")
+                    } else {
+                        format!("Newest first · {count} events (tap for JSON)")
+                    }
+                })
+                .number_of_lines(1)
+                .text_size(px(font_size::MICRO))
+                .text_color(theme::muted_fg),
+            );
 
-                    view()
-                        .test_id("diag-event-row")
-                        .w_full()
-                        .overflow_hidden()
-                        .rounded(px(radius::INSET))
-                        .bg(theme::surface_inset)
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .gap(px(6.0))
-                        .on_press(move || {
-                            store.expanded_event_ids.update(|set| {
-                                if !set.remove(&ev_id) {
-                                    set.insert(ev_id);
-                                }
-                            });
-                        })
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(status_dot(tone, 8.0))
-                                        .child(
-                                            text(move || {
-                                                let lang = store.language();
-                                                ev_sig.with(|ev| ev.kind.humanize(lang))
-                                            })
-                                            .test_id("diag-event-summary")
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .number_of_lines(1)
-                                            .text_size(px(if is_phone {
-                                                font_size::CONTROL
-                                            } else {
-                                                font_size::BODY
-                                            }))
-                                            .text_color(theme::fg),
-                                        ),
-                                )
-                                .child(
-                                    text(move || {
-                                        ev_sig
-                                            .with(|ev| ev.timestamp.format("%H:%M:%S").to_string())
+        diag_surface(form)
+            .child(header)
+            .child(hairline())
+            .child(
+                scroll()
+                    .test_id("events-scroll-viewport")
+                    .w_full()
+                    .max_h(px(viewport_max_h))
+                    .child(
+                        view().w_full().p(px(10.0)).gap(px(6.0)).child(each(
+                            move || reversed_events.get(),
+                            |ev| ev.id,
+                            move |ev_sig, _| {
+                                let ev_id = ev_sig.with_untracked(|ev| ev.id);
+                                let tone = move || {
+                                    ev_sig.with(|ev| match ev.kind.severity() {
+                                        EventSeverity::Success => Tone::Connected,
+                                        EventSeverity::Info => Tone::Info,
+                                        EventSeverity::Warn => Tone::Warn,
+                                        EventSeverity::Error => Tone::Error,
                                     })
-                                    .test_id("diag-event-ts")
-                                    .flex_shrink_0()
-                                    .font_family(mono_font())
-                                    .tabular_nums()
-                                    .text_size(px(font_size::MICRO))
-                                    .text_color(theme::text_faint),
-                                ),
-                        )
-                        .child(when(
-                            move || store.expanded_event_ids.get().contains(&ev_id),
-                            move || {
+                                };
+
                                 view()
+                                    .test_id("diag-event-row")
                                     .w_full()
                                     .overflow_hidden()
-                                    .p(px(8.0))
-                                    .rounded(px(radius::CONTROL))
-                                    .bg(theme::card)
-                                    .border_1()
-                                    .border_color(theme::surface_line)
+                                    .rounded(px(radius::INSET))
+                                    .bg(theme::surface_inset)
+                                    .px(px(12.0))
+                                    .py(px(9.0))
+                                    .gap(px(6.0))
+                                    .on_press(move || {
+                                        store.expanded_event_ids.update(|set| {
+                                            if !set.remove(&ev_id) {
+                                                set.insert(ev_id);
+                                            }
+                                        });
+                                    })
                                     .child(
-                                        text(move || ev_sig.with(|ev| ev.raw_json.clone()))
+                                        view()
                                             .w_full()
-                                            .min_w(px(0.0))
-                                            .font_family(mono_font())
-                                            .text_size(px(11.5))
-                                            .text_color(theme::muted_fg),
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(status_dot(tone, 8.0))
+                                                    .child(
+                                                        text(move || {
+                                                            let lang = store.language();
+                                                            ev_sig.with(|ev| ev.kind.humanize(lang))
+                                                        })
+                                                        .test_id("diag-event-summary")
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .number_of_lines(1)
+                                                        .text_size(px(if is_phone {
+                                                            font_size::CONTROL
+                                                        } else {
+                                                            font_size::BODY
+                                                        }))
+                                                        .text_color(theme::fg),
+                                                    ),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    ev_sig.with(|ev| {
+                                                        ev.timestamp.format("%H:%M:%S").to_string()
+                                                    })
+                                                })
+                                                .test_id("diag-event-ts")
+                                                .flex_shrink_0()
+                                                .font_family(mono_font())
+                                                .tabular_nums()
+                                                .text_size(px(font_size::MICRO))
+                                                .text_color(theme::text_faint),
+                                            ),
                                     )
+                                    .child(when(
+                                        move || store.expanded_event_ids.get().contains(&ev_id),
+                                        move || {
+                                            view()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .p(px(8.0))
+                                                .rounded(px(radius::CONTROL))
+                                                .bg(theme::card)
+                                                .border_1()
+                                                .border_color(theme::surface_line)
+                                                .child(
+                                                    text(move || {
+                                                        ev_sig.with(|ev| ev.raw_json.clone())
+                                                    })
+                                                    .w_full()
+                                                    .min_w(px(0.0))
+                                                    .font_family(mono_font())
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme::muted_fg),
+                                                )
+                                        },
+                                    ))
                             },
-                        ))
-                },
-            ))
+                        )),
+                    ),
+            )
     })
     .into_element()
 }
@@ -534,6 +737,8 @@ fn events_tab(store: AppStore, form: DeviceForm) -> AnyElement {
 // ============================================================================
 // Unified Searchable & Filterable Log Console + Sanitized Export
 // ============================================================================
+
+const LOG_DISPLAY_LIMIT: usize = 200;
 
 fn logs_tab(store: AppStore, form: DeviceForm) -> AnyElement {
     let is_desktop = form == DeviceForm::Desktop;
@@ -565,83 +770,67 @@ fn logs_tab(store: AppStore, form: DeviceForm) -> AnyElement {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
+                    .child(log_pause_toggle_button(store).flex_1().min_w(px(0.0)))
                     .child(
                         app_button_icon(
                             ButtonKind::Default,
                             ButtonSize::Sm,
-                            Icon::Pause,
-                            move || {
-                                let is_zh = store.language() == Language::ZhCn;
-                                SharedString::from(if store.log_paused.get() {
-                                    if is_zh { "继续" } else { "Resume" }
-                                } else if is_zh {
-                                    "暂停"
-                                } else {
-                                    "Pause"
-                                })
-                            },
-                            move || store.log_paused.update(|p| *p = !*p),
+                            Icon::Trash,
+                            move || SharedString::from(store.t("action.clear_logs")),
+                            move || store.clear_logs(),
                         )
-                        .flex_1(),
-                    )
-                    .child(
-                        app_button_icon(
-                            ButtonKind::Default,
-                            ButtonSize::Sm,
-                            Icon::Download,
-                            move || SharedString::from(store.t("action.export_diag")),
-                            move || export_diag_bundle(store),
-                        )
-                        .flex_1(),
-                    )
-                    .child(app_button_icon(
-                        ButtonKind::Ghost,
-                        ButtonSize::Sm,
-                        Icon::Trash,
-                        move || SharedString::from(store.t("action.clear_logs")),
-                        move || store.clear_logs(),
-                    )),
+                        .test_id("diag-clear-logs")
+                        .flex_1()
+                        .min_w(px(0.0)),
+                    ),
+            )
+            .child(
+                app_button_icon(
+                    ButtonKind::Default,
+                    ButtonSize::Sm,
+                    Icon::Download,
+                    move || SharedString::from(store.t("action.export_diag")),
+                    move || export_diag_bundle(store),
+                )
+                .test_id("diag-export-bundle")
+                .w_full(),
             )
             .into_element()
     } else {
         search_input.into_element()
     };
 
-    let chips_row = if is_phone {
-        view().flex_row().items_center().gap(px(6.0))
-    } else {
-        view()
-            .w_full()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-    }
-    .child(level_chip(store, LogLevel::Error, Tone::Error))
-    .child(level_chip(store, LogLevel::Warn, Tone::Warn))
-    .child(level_chip(store, LogLevel::Info, Tone::Info))
-    .child(level_chip(store, LogLevel::Debug, Tone::Neutral))
-    .child(level_chip(store, LogLevel::Trace, Tone::Neutral))
-    .child(source_chip(store, None, "全部来源", "All"))
-    .child(source_chip(store, Some(LogSource::Core), "Core", "Core"))
-    .child(source_chip(
-        store,
-        Some(LogSource::Tunnel),
-        "Tunnel",
-        "Tunnel",
-    ))
-    .child(source_chip(store, Some(LogSource::App), "App", "App"));
+    let level_row = view()
+        .test_id("logs-level-filters")
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(if is_phone { 5.0 } else { 6.0 }))
+        .child(level_chip(store, LogLevel::Error, Tone::Error))
+        .child(level_chip(store, LogLevel::Warn, Tone::Warn))
+        .child(level_chip(store, LogLevel::Info, Tone::Info))
+        .child(level_chip(store, LogLevel::Debug, Tone::Neutral))
+        .child(level_chip(store, LogLevel::Trace, Tone::Neutral));
 
-    let filter_bar: AnyElement = if is_phone {
-        scroll()
-            .horizontal()
-            .scrollbar(false)
-            .w_full()
-            .child(chips_row)
-            .into_element()
-    } else {
-        chips_row.into_element()
-    };
+    let source_row = view()
+        .test_id("logs-source-filters")
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(if is_phone { 5.0 } else { 6.0 }))
+        .child(source_chip(store, None, "全部来源", "All"))
+        .child(source_chip(store, Some(LogSource::Core), "Core", "Core"))
+        .child(source_chip(
+            store,
+            Some(LogSource::Tunnel),
+            "Tunnel",
+            "Tunnel",
+        ))
+        .child(source_chip(store, Some(LogSource::App), "App", "App"));
+
+    let filter_bar = view().w_full().gap(px(6.0)).child(level_row).child(source_row);
 
     let toolbar = if is_desktop {
         view()
@@ -657,30 +846,75 @@ fn logs_tab(store: AppStore, form: DeviceForm) -> AnyElement {
             .child(filter_bar)
     };
 
-    let total_empty = computed(move || store.log_entries.with(|v| v.is_empty()));
-    let filtered_logs = computed(move || {
+    let paused_banner = when(
+        move || store.log_paused.get(),
+        move || {
+            alert_banner(
+                Tone::Warn,
+                move || {
+                    let is_zh = store.language() == Language::ZhCn;
+                    let pending = store.log_paused_pending.get();
+                    SharedString::from(if is_zh {
+                        if pending > 0 {
+                            format!(
+                                "日志记录已暂停，当前视图已冻结（后台新缓冲 {pending} 条，点击「继续记录」同步）"
+                            )
+                        } else {
+                            "日志记录已暂停，当前视图已冻结；点击「继续记录」恢复实时刷新"
+                                .to_string()
+                        }
+                    } else if pending > 0 {
+                        format!(
+                            "Log stream paused — view frozen (+{pending} buffered; press Resume to sync)"
+                        )
+                    } else {
+                        "Log stream paused — view frozen; press Resume for live updates".to_string()
+                    })
+                },
+                None,
+            )
+            .test_id("logs-paused-banner")
+        },
+    );
+
+    let total_count = computed(move || store.log_entries.with(|v| v.len()));
+    let total_empty = computed(move || total_count.get() == 0);
+    let filtered_state = computed(move || {
         let kw = store.log_search.get().trim().to_ascii_lowercase();
         let levels = store.log_levels.get();
         let src = store.log_source.get();
         let inst_filter = store.log_instance_filter.get();
 
         store.log_entries.with(|entries| {
-            entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| levels.is_empty() || levels.contains(&e.level))
-                .filter(|(_, e)| src.is_none() || src == Some(e.source))
-                .filter(|(_, e)| {
-                    inst_filter.is_none() || e.instance_id == inst_filter || e.instance_id.is_none()
-                })
-                .filter(|(_, e)| kw.is_empty() || e.message.to_ascii_lowercase().contains(&kw))
-                .rev()
-                .take(200)
-                .map(|(seq, e)| (seq, e.clone()))
-                .collect::<Vec<_>>()
+            let mut matched = 0usize;
+            let mut shown = Vec::new();
+            for entry in entries.iter().rev() {
+                if !levels.is_empty() && !levels.contains(&entry.level) {
+                    continue;
+                }
+                if src.is_some() && src != Some(entry.source) {
+                    continue;
+                }
+                if inst_filter.is_some()
+                    && entry.instance_id != inst_filter
+                    && entry.instance_id.is_some()
+                {
+                    continue;
+                }
+                if !kw.is_empty() && !entry.message.to_ascii_lowercase().contains(&kw) {
+                    continue;
+                }
+                matched += 1;
+                if shown.len() < LOG_DISPLAY_LIMIT {
+                    shown.push(entry.clone());
+                }
+            }
+            (shown, matched)
         })
     });
-    let filtered_empty = computed(move || filtered_logs.with(|v| v.is_empty()));
+    let filtered_logs = computed(move || filtered_state.with(|(v, _)| v.clone()));
+    let filtered_matched = computed(move || filtered_state.with(|(_, m)| *m));
+    let filtered_empty = computed(move || filtered_matched.get() == 0);
 
     let log_list = when(total_empty, move || {
         diag_surface(form).p(px(24.0)).child(empty_state_v3(
@@ -744,58 +978,161 @@ fn logs_tab(store: AppStore, form: DeviceForm) -> AnyElement {
             ))
         })
         .otherwise(move || {
-            diag_surface(form).p(px(10.0)).gap(px(4.0)).child(each(
-                move || filtered_logs.get(),
-                |(seq, e)| (*seq, e.timestamp.timestamp_millis()),
-                move |row_sig, _| {
-                    let tone = move || {
-                        row_sig.with(|(_, entry)| match entry.level {
-                            LogLevel::Error => Tone::Error,
-                            LogLevel::Warn => Tone::Warn,
-                            LogLevel::Info => Tone::Info,
-                            _ => Tone::Neutral,
-                        })
-                    };
+            let viewport_max_h = match form {
+                DeviceForm::Phone => 280.0,
+                DeviceForm::Desktop => 300.0,
+                DeviceForm::Pad { .. } => 360.0,
+            };
+
+            let console_header = view()
+                .w_full()
+                .px(px(12.0))
+                .py(px(7.0))
+                .bg(theme::surface_inset)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(move || {
+                        let shown = filtered_logs.with(|v| v.len());
+                        let matched = filtered_matched.get();
+                        let total = total_count.get();
+                        let is_zh = store.language() == Language::ZhCn;
+                        if matched > shown {
+                            if is_zh {
+                                format!("最新在前 · 显示 {shown} / 匹配 {matched} 条")
+                            } else {
+                                format!("Newest first · {shown} of {matched}")
+                            }
+                        } else if matched != total {
+                            if is_zh {
+                                format!("最新在前 · 匹配 {matched} / 共 {total} 条")
+                            } else {
+                                format!("Newest first · {matched} of {total}")
+                            }
+                        } else if is_zh {
+                            format!("最新在前 · 共 {total} 条")
+                        } else {
+                            format!("Newest first · {total} entries")
+                        }
+                    })
+                    .test_id("logs-count-summary")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .number_of_lines(1)
+                    .text_size(px(font_size::MICRO))
+                    .text_color(theme::muted_fg),
+                )
+                .child(
                     view()
-                        .w_full()
-                        .overflow_hidden()
+                        .flex_shrink_0()
                         .flex_row()
-                        .items_start()
-                        .gap(px(8.0))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(radius::CONTROL))
-                        .child(status_pill(
-                            tone,
-                            move || SharedString::from(row_sig.with(|(_, e)| e.level.as_str())),
-                            false,
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(status_dot(
+                            move || {
+                                if store.log_paused.get() {
+                                    Tone::Warn
+                                } else {
+                                    Tone::Connected
+                                }
+                            },
+                            6.5,
                         ))
                         .child(
                             text(move || {
-                                row_sig.with(|(_, entry)| {
-                                    format!(
-                                        "{} [{}] {}",
-                                        entry.timestamp.format("%H:%M:%S"),
-                                        entry.source.as_str(),
-                                        entry.message
-                                    )
-                                })
+                                let is_zh = store.language() == Language::ZhCn;
+                                if store.log_paused.get() {
+                                    if is_zh { "已暂停" } else { "Paused" }
+                                } else if is_zh {
+                                    "实时"
+                                } else {
+                                    "Live"
+                                }
                             })
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .font_family(mono_font())
-                            .text_size(px(12.0))
-                            .text_color(theme::fg),
-                        )
-                },
-            ))
+                            .number_of_lines(1)
+                            .text_size(px(font_size::MICRO))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if store.log_paused.get() {
+                                    theme::status_warn()
+                                } else {
+                                    theme::accent_ink()
+                                }
+                            }),
+                        ),
+                );
+
+            diag_surface(form)
+                .child(console_header)
+                .child(hairline())
+                .child(
+                    scroll()
+                        .test_id("logs-scroll-viewport")
+                        .w_full()
+                        .max_h(px(viewport_max_h))
+                        .child(
+                            view().w_full().p(px(8.0)).gap(px(4.0)).child(each(
+                                move || filtered_logs.get(),
+                                |e| e.id,
+                                move |row_sig, _| {
+                                    let tone = move || {
+                                        row_sig.with(|entry| match entry.level {
+                                            LogLevel::Error => Tone::Error,
+                                            LogLevel::Warn => Tone::Warn,
+                                            LogLevel::Info => Tone::Info,
+                                            _ => Tone::Neutral,
+                                        })
+                                    };
+                                    view()
+                                        .test_id("diag-log-row")
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .flex_row()
+                                        .items_start()
+                                        .gap(px(8.0))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(radius::CONTROL))
+                                        .child(status_pill(
+                                            tone,
+                                            move || {
+                                                SharedString::from(
+                                                    row_sig.with(|e| e.level.as_str()),
+                                                )
+                                            },
+                                            false,
+                                        ))
+                                        .child(
+                                            text(move || {
+                                                row_sig.with(|entry| {
+                                                    format!(
+                                                        "{} [{}] {}",
+                                                        entry.timestamp.format("%H:%M:%S"),
+                                                        entry.source.as_str(),
+                                                        entry.message
+                                                    )
+                                                })
+                                            })
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .font_family(mono_font())
+                                            .text_size(px(12.0))
+                                            .text_color(theme::fg),
+                                        )
+                                },
+                            )),
+                        ),
+                )
         })
     });
 
     view()
         .w_full()
-        .gap(px(12.0))
+        .gap(px(10.0))
         .child(toolbar)
+        .child(paused_banner)
         .child(log_list)
         .into_element()
 }
