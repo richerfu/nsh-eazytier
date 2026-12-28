@@ -145,29 +145,34 @@ pub fn install_desktop_menu_and_tray(store: AppStore, show_main: Rc<dyn Fn()>) {
         let lang = store.language();
         let show = show_for_menu.clone();
         let show_settings = show_for_menu.clone();
-        let file_menu = MenuItem::submenu(
-            store.t("menu.file"),
-            [
-                MenuItem::new(store.t("action.new_import"))
-                    .shortcut("mod+n")
-                    .on_select(move || {
-                        show();
-                        store.open_new_import_modal();
-                    }),
-                MenuItem::new(store.t("action.command_palette"))
-                    .shortcut("mod+k")
-                    .on_select(move || {
-                        store.toggle_command_palette();
-                    }),
-                MenuItem::separator(),
-                MenuItem::new(store.t("nav.settings"))
-                    .shortcut("mod+,")
-                    .on_select(move || {
-                        show_settings();
-                        store.navigate_tab(crate::state::NavTab::Settings);
-                    }),
-            ],
-        );
+        let mut file_items = vec![
+            MenuItem::new(store.t("action.new_import"))
+                .shortcut("mod+n")
+                .on_select(move || {
+                    show();
+                    store.open_new_import_modal();
+                }),
+            MenuItem::new(store.t("action.command_palette"))
+                .shortcut("mod+k")
+                .on_select(move || {
+                    store.toggle_command_palette();
+                }),
+            MenuItem::separator(),
+            MenuItem::new(store.t("nav.settings"))
+                .shortcut("mod+,")
+                .on_select(move || {
+                    show_settings();
+                    store.navigate_tab(crate::state::NavTab::Settings);
+                }),
+        ];
+        if store.supports_app_updates() {
+            let show_update = show_for_menu.clone();
+            file_items.push(MenuItem::new(store.t("update.check")).on_select(move || {
+                show_update();
+                store.check_app_update(true);
+            }));
+        }
+        let file_menu = MenuItem::submenu(store.t("menu.file"), file_items);
 
         let _ = lang;
         let _ = CoreMenuItem::Separator;

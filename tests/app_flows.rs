@@ -2110,3 +2110,183 @@ fn windows_and_linux_desktop_parity_shortcuts_editor_and_preferences() {
             .unwrap();
     }
 }
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        // Serialized under `TEST_STATE_LOCK` in `tests/app_flows.rs`.
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[test]
+fn desktop_only_app_update_visibility_and_interactive_check() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    for desktop_os in [Os::MacOs, Os::Windows, Os::Linux] {
+        let _guard = IsolatedStateGuard::acquire();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock update server");
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let release_json = format!(
+            r#"{{
+              "tag_name": "v9.9.9",
+              "name": "EasyTier v9.9.9",
+              "body": "- Faster mesh handshakes\n- Desktop auto-update verification",
+              "html_url": "{base}/releases/tag/v9.9.9",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {{"name": "EasyTier-v9.9.9-macos-arm64.dmg", "browser_download_url": "{base}/download/EasyTier-v9.9.9-macos-arm64.dmg", "size": 10485760}},
+                {{"name": "EasyTier-v9.9.9-windows-x86_64-setup.exe", "browser_download_url": "{base}/download/EasyTier-v9.9.9-windows-x86_64-setup.exe", "size": 10485760}},
+                {{"name": "EasyTier-v9.9.9-linux-x86_64.AppImage", "browser_download_url": "{base}/download/EasyTier-v9.9.9-linux-x86_64.AppImage", "size": 10485760}}
+              ]
+            }}"#
+        );
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    release_json.len(),
+                    release_json
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let _env_guard = EnvVarGuard::set("EASYTIER_UPDATE_API_URL", &format!("{base}/latest.json"));
+
+        let mut app = start_viewport(
+            1360.0,
+            840.0,
+            desktop_os,
+            None,
+            Idiom::Desktop,
+            ReservedRegions::NONE,
+        );
+        app.wait_for("id:shell-desktop").unwrap();
+
+        // Command Palette exposes `检查更新` on Windows / Linux / macOS.
+        app.press_key("mod+k").unwrap();
+        app.wait_for("检查更新").unwrap();
+        app.press_key("escape").unwrap();
+
+        // Preferences -> About exposes `id:about-check-update-btn` and clicking it opens `id:app-update-modal`.
+        app.press("id:desktop-settings-trigger").unwrap();
+        app.wait_for("id:desktop-prefs-window").unwrap();
+        app.press("id:prefs-cat-about").unwrap();
+        app.wait_for("id:about-check-update-btn").unwrap();
+        assert_visible_unclipped(&app, "id:about-check-update-btn", 60.0, 22.0);
+
+        app.press("id:about-check-update-btn").unwrap();
+        app.wait_for("id:app-update-modal").unwrap();
+        app.wait_for("id:app-update-version-badge").unwrap();
+        app.wait_for("EasyTier v9.9.9").unwrap();
+        app.wait_for("id:app-update-download-btn").unwrap();
+
+        app.press("id:app-update-later-btn").unwrap();
+        app.wait_for_gone("id:app-update-modal", GONE_TIMEOUT)
+            .unwrap();
+
+        let _ = server.join();
+    }
+}
+
+#[test]
+fn mobile_and_harmonyos_hide_and_disable_app_updates() {
+    // 1. HarmonyOS Phone, iOS Phone, and Android Phone: Settings -> About must NOT show Check Updates.
+    for (label, target_os, platform) in [
+        ("HarmonyOS Phone", Os::Android, Some("harmonyos")),
+        ("iOS Phone", Os::Ios, None),
+        ("Android Phone", Os::Android, None),
+    ] {
+        let _guard = IsolatedStateGuard::acquire();
+        let mut app = start_viewport(
+            390.0,
+            844.0,
+            target_os,
+            platform,
+            Idiom::Phone,
+            ReservedRegions::NONE,
+        );
+        app.wait_for("id:shell-phone").unwrap();
+        app.press("id:phone-tab-settings").unwrap();
+        app.wait_for("id:phone-settings-row-about").unwrap();
+        app.press("id:phone-settings-row-about").unwrap();
+        app.wait_for("id:phone-page-about").unwrap();
+        app.wait_for("访问官网").unwrap();
+
+        assert!(
+            !app.screen().matches("id:about-check-update-btn").unwrap(),
+            "{label} must not render `about-check-update-btn`"
+        );
+        assert!(
+            !app.screen().shows("检查更新") && !app.screen().shows("Check for Updates"),
+            "{label} must not display Check Updates copy"
+        );
+    }
+
+    // 2. HarmonyOS 2-in-1 PC (`DeviceForm::Desktop`, `platform: Some("harmonyos")`):
+    //    neither Preferences -> About nor Command Palette may display Check Updates.
+    {
+        let _guard = IsolatedStateGuard::acquire();
+        let mut app = start_viewport(
+            1360.0,
+            840.0,
+            Os::Android,
+            Some("harmonyos"),
+            Idiom::Desktop,
+            ReservedRegions::NONE,
+        );
+        app.wait_for("id:shell-desktop").unwrap();
+
+        app.press("id:desktop-settings-trigger").unwrap();
+        app.wait_for("id:desktop-prefs-window").unwrap();
+        app.press("id:prefs-cat-about").unwrap();
+        app.wait_for("访问官网").unwrap();
+
+        assert!(
+            !app.screen().matches("id:about-check-update-btn").unwrap(),
+            "HarmonyOS 2-in-1 PC must not render `about-check-update-btn`"
+        );
+        assert!(
+            !app.screen().shows("检查更新") && !app.screen().shows("Check for Updates"),
+            "HarmonyOS 2-in-1 PC Preferences -> About must not display Check Updates copy"
+        );
+
+        app.press("id:desktop-prefs-close").unwrap();
+        app.wait_for_gone("id:desktop-prefs-window", GONE_TIMEOUT)
+            .unwrap();
+
+        app.press_key("mod+k").unwrap();
+        app.wait_for("新建 / 导入").unwrap();
+        assert!(
+            !app.screen().shows("检查更新") && !app.screen().shows("Check for Updates"),
+            "HarmonyOS 2-in-1 PC Command Palette must not expose Check Updates"
+        );
+        app.press_key("escape").unwrap();
+    }
+}

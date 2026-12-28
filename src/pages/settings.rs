@@ -18,6 +18,24 @@ use nsh_core::picker::FilePickRequest;
 use nsh_core::prelude::*;
 
 use crate::platform::TargetPlatform;
+#[cfg(all(
+    feature = "update",
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
+use crate::state::telemetry::format_bytes;
+#[cfg(all(
+    feature = "update",
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
+use crate::state::{AppUpdateState, RelaunchStrategy};
 use crate::state::{AppStore, DiagnosticsSubTab, PhoneRoute, SettingsCategory, ToastKind};
 use crate::ui::theme::{
     self, AccentPreset, DeviceForm, Tone, apply_accent_preset, font_size, radius, space,
@@ -2197,16 +2215,52 @@ fn about_section(store: AppStore, is_phone: bool) -> View {
     )
     .child(status_pill(
         Tone::Connected,
-        SharedString::from(format!("GUI v0.1.0 · Core v{EASYTIER_COMPAT_VERSION}")),
+        SharedString::from(format!(
+            "GUI v{} · Core v{EASYTIER_COMPAT_VERSION}",
+            env!("CARGO_PKG_VERSION")
+        )),
         true,
     ));
 
     let row_px = if is_phone { 16.0 } else { 14.0 };
+    let mut actions_row = view()
+        .px(px(row_px))
+        .py(px(10.0))
+        .flex_row()
+        .flex_wrap()
+        .gap(px(8.0));
+
+    // Update checking is strictly supported & displayed on Windows, Linux, and macOS only
+    // (never supported or shown on HarmonyOS, iOS, or Android).
+    #[cfg(all(
+        feature = "update",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
+    ))]
+    if store.supports_app_updates() {
+        actions_row = actions_row.child(desktop_check_update_button(store));
+    }
+
+    actions_row = actions_row.child(app_button_icon(
+        ButtonKind::Ghost,
+        ButtonSize::Sm,
+        Icon::ExternalLink,
+        if is_zh { "访问官网" } else { "Website" },
+        move || {
+            store.spawn_app(async move {
+                let _ = open_url("https://easytier.cn").await;
+            });
+        },
+    ));
+
     let rows: Vec<AnyElement> = vec![
         view()
             .px(px(row_px))
             .py(px(4.0))
-            .child(kv_row("EasyTier", "v0.1.0", true))
+            .child(kv_row("EasyTier", format!("v{}", env!("CARGO_PKG_VERSION")), true))
             .into_element(),
         view()
             .px(px(row_px))
@@ -2235,41 +2289,7 @@ fn about_section(store: AppStore, is_phone: bool) -> View {
                 false,
             ))
             .into_element(),
-        view()
-            .px(px(row_px))
-            .py(px(10.0))
-            .flex_row()
-            .flex_wrap()
-            .gap(px(8.0))
-            .child(app_button_icon(
-                ButtonKind::Default,
-                ButtonSize::Sm,
-                Icon::Refresh,
-                if is_zh { "检查更新" } else { "Check Updates" },
-                move || {
-                    store.show_toast(
-                        "update-check",
-                        ToastKind::Info,
-                        if is_zh {
-                            format!("当前已是最新版本 (v{EASYTIER_COMPAT_VERSION})")
-                        } else {
-                            format!("EasyTier is up to date (v{EASYTIER_COMPAT_VERSION})")
-                        },
-                    );
-                },
-            ))
-            .child(app_button_icon(
-                ButtonKind::Ghost,
-                ButtonSize::Sm,
-                Icon::ExternalLink,
-                if is_zh { "访问官网" } else { "Website" },
-                move || {
-                    store.spawn_app(async move {
-                        let _ = open_url("https://easytier.cn").await;
-                    });
-                },
-            ))
-            .into_element(),
+        actions_row.into_element(),
     ];
 
     view()
@@ -2290,6 +2310,543 @@ fn about_section(store: AppStore, is_phone: bool) -> View {
                 ))
                 .child(grouped_card(rows, is_phone)),
         )
+}
+
+#[cfg(all(
+    feature = "update",
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
+fn desktop_check_update_button(store: AppStore) -> AnyElement {
+    let btn = button()
+        .test_id("about-check-update-btn")
+        .on_press(move || {
+            match store.app_update_state.get_untracked() {
+                AppUpdateState::Available(_)
+                | AppUpdateState::Downloading { .. }
+                | AppUpdateState::Installing { .. }
+                | AppUpdateState::ReadyToRestart { .. } => {
+                    store.open_app_update_modal();
+                }
+                AppUpdateState::Checking => {}
+                AppUpdateState::Idle
+                | AppUpdateState::UpToDate { .. }
+                | AppUpdateState::Failed { .. } => {
+                    store.check_app_update(true);
+                }
+            }
+        })
+        .disabled(move || matches!(store.app_update_state.get(), AppUpdateState::Checking))
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(radius::CONTROL))
+        .border_curve(BorderCurve::Continuous)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .bg(move || match store.app_update_state.get() {
+            AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
+                theme::primary_tint()
+            }
+            _ => theme::surface_raised(),
+        })
+        .border_1()
+        .border_color(move || match store.app_update_state.get() {
+            AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
+                theme::primary_border()
+            }
+            _ => theme::surface_line(),
+        })
+        .hover(|s| s.bg(theme::raised_hover))
+        .active(|s| s.opacity(0.9))
+        .disabled_style(|s| s.opacity(0.6))
+        .child(
+            when(
+                move || store.app_update_state.with(AppUpdateState::is_busy),
+                || loading_spinner(12.0, theme::accent_ink),
+            )
+            .otherwise(move || {
+                icon(Icon::Refresh, 13.0, move || match store.app_update_state.get() {
+                    AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
+                        theme::accent_ink()
+                    }
+                    _ => theme::fg(),
+                })
+            }),
+        )
+        .child(
+            text(move || match store.app_update_state.get() {
+                AppUpdateState::Checking => SharedString::from(store.t("update.checking")),
+                AppUpdateState::Available(info) => SharedString::from(store.t_fmt(
+                    "update.available_badge",
+                    &[("version", info.latest_version.as_str())],
+                )),
+                AppUpdateState::Downloading { .. } => {
+                    SharedString::from(store.t("update.downloading_simple"))
+                }
+                AppUpdateState::Installing { .. } => {
+                    SharedString::from(store.t("update.installing"))
+                }
+                AppUpdateState::ReadyToRestart { .. } => {
+                    SharedString::from(store.t("update.restart_now"))
+                }
+                AppUpdateState::Idle
+                | AppUpdateState::UpToDate { .. }
+                | AppUpdateState::Failed { .. } => SharedString::from(store.t("update.check")),
+            })
+            .number_of_lines(1)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || match store.app_update_state.get() {
+                AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
+                    theme::accent_ink()
+                }
+                _ => theme::fg(),
+            }),
+        );
+    btn.into_element()
+}
+
+/// Desktop-only (`Windows` / `Linux` / `macOS`) Software Update dialog body.
+#[cfg(all(
+    feature = "update",
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
+pub fn app_update_modal(store: AppStore) -> View {
+    view()
+        .test_id("app-update-modal")
+        .w_full()
+        .child(dynamic(move || {
+            let state = store.app_update_state.get();
+            let Some(info) = state.info().cloned() else {
+                let status_text = match &state {
+                    AppUpdateState::Checking => store.t("update.checking").to_owned(),
+                    AppUpdateState::UpToDate { current_version } => {
+                        store.t_fmt("update.up_to_date", &[("version", current_version)])
+                    }
+                    AppUpdateState::Failed { message, .. } => {
+                        store.t_fmt("update.check_failed", &[("err", message)])
+                    }
+                    _ => format!("EasyTier v{}", env!("CARGO_PKG_VERSION")),
+                };
+                let is_checking = matches!(state, AppUpdateState::Checking);
+                return view()
+                    .w_full()
+                    .gap(px(14.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .p(px(14.0))
+                            .rounded(px(radius::CARD))
+                            .bg(theme::surface_inset)
+                            .border_1()
+                            .border_color(theme::surface_line)
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .children(is_checking.then(|| loading_spinner(15.0, theme::accent_ink)))
+                            .child(
+                                text(status_text)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(font_size::BODY))
+                                    .text_color(theme::fg),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(app_button(
+                                ButtonKind::Default,
+                                ButtonSize::Md,
+                                move || SharedString::from(store.t("update.close")),
+                                move || store.close_modal(),
+                            ))
+                            .child(
+                                app_button(
+                                    ButtonKind::Primary,
+                                    ButtonSize::Md,
+                                    move || SharedString::from(store.t("update.check")),
+                                    move || store.check_app_update(true),
+                                )
+                                .disabled(is_checking),
+                            ),
+                    )
+                    .into_element();
+            };
+
+            let version_delta = store.t_fmt(
+                "update.version_change",
+                &[
+                    ("current", info.current_version.as_str()),
+                    ("latest", info.latest_version.as_str()),
+                ],
+            );
+            let can_self_update = info.can_self_update();
+            let capability_hint = if can_self_update {
+                store.t("update.self_update_hint")
+            } else {
+                store.t("update.external_hint")
+            };
+            let asset_summary = match (info.asset_name(), info.asset_size()) {
+                (Some(name), Some(bytes)) => Some(format!("{name} · {}", format_bytes(bytes))),
+                (Some(name), None) => Some(name.to_owned()),
+                _ => None,
+            };
+            let notes_text = if info.release_notes.trim().is_empty() {
+                store.t("update.no_notes").to_owned()
+            } else {
+                info.release_notes.clone()
+            };
+
+            let mut header_card = view()
+                .w_full()
+                .p(px(14.0))
+                .gap(px(8.0))
+                .rounded(px(radius::CARD))
+                .bg(theme::surface_inset)
+                .border_1()
+                .border_color(theme::surface_line)
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            text(info.release_name.clone())
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::fg),
+                        )
+                        .child(
+                            view()
+                                .test_id("app-update-version-badge")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(theme::primary_tint)
+                                .border_1()
+                                .border_color(theme::primary_border)
+                                .child(
+                                    text(version_delta)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_ink),
+                                ),
+                        ),
+                )
+                .child(
+                    text(capability_hint)
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(theme::muted_fg),
+                );
+
+            if let Some(asset_line) = asset_summary {
+                header_card = header_card.child(
+                    text(asset_line)
+                        .text_size(px(11.0))
+                        .text_color(theme::muted_fg),
+                );
+            }
+
+            let notes_card = view()
+                .w_full()
+                .gap(px(6.0))
+                .child(
+                    text(move || store.t("update.release_notes"))
+                        .text_size(px(font_size::CAPTION))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::muted_fg),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .rounded(px(radius::CONTROL))
+                        .bg(theme::surface_inset)
+                        .border_1()
+                        .border_color(theme::surface_line)
+                        .p(px(12.0))
+                        .overflow_hidden()
+                        .child(
+                            scroll().w_full().max_h(px(180.0)).child(
+                                text(notes_text)
+                                    .w_full()
+                                    .text_size(px(font_size::BODY))
+                                    .text_color(theme::fg),
+                            ),
+                        ),
+                );
+
+            let status_section: Option<View> = match &state {
+                AppUpdateState::Downloading {
+                    downloaded, total, ..
+                } => {
+                    let (progress_label, ratio) = match total {
+                        Some(tot) if *tot > 0 => {
+                            let pct =
+                                ((*downloaded as f64 / *tot as f64) * 100.0).clamp(0.0, 100.0);
+                            let label = format!(
+                                "{:.0}% ({} / {})",
+                                pct,
+                                format_bytes(*downloaded),
+                                format_bytes(*tot)
+                            );
+                            (label, (pct as f32).clamp(2.0, 100.0))
+                        }
+                        _ => (format_bytes(*downloaded), 25.0),
+                    };
+                    let msg = store.t_fmt("update.downloading", &[("progress", &progress_label)]);
+                    Some(
+                        view()
+                            .w_full()
+                            .p(px(12.0))
+                            .gap(px(8.0))
+                            .rounded(px(radius::CONTROL))
+                            .bg(theme::primary_tint)
+                            .border_1()
+                            .border_color(theme::primary_border)
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(loading_spinner(14.0, theme::accent_ink))
+                                    .child(
+                                        text(msg)
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_size(px(font_size::CAPTION))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::accent_ink),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme::surface_inset)
+                                    .overflow_hidden()
+                                    .child(
+                                        view()
+                                            .h_full()
+                                            .w(percentage(ratio))
+                                            .rounded_full()
+                                            .bg(theme::primary),
+                                    ),
+                            ),
+                    )
+                }
+                AppUpdateState::Installing { .. } => Some(
+                    view()
+                        .w_full()
+                        .p(px(12.0))
+                        .rounded(px(radius::CONTROL))
+                        .bg(theme::primary_tint)
+                        .border_1()
+                        .border_color(theme::primary_border)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(loading_spinner(14.0, theme::accent_ink))
+                        .child(
+                            text(move || store.t("update.installing"))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(font_size::CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::accent_ink),
+                        ),
+                ),
+                AppUpdateState::ReadyToRestart { relaunch, .. } => {
+                    let banner_key = match relaunch {
+                        RelaunchStrategy::WindowsInstallerLaunched => "update.installer_launched",
+                        RelaunchStrategy::NshRestart | RelaunchStrategy::LinuxAppImage(_) => {
+                            "update.ready_restart"
+                        }
+                    };
+                    Some(
+                        view()
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(px(radius::CONTROL))
+                            .bg(theme::primary_tint)
+                            .border_1()
+                            .border_color(theme::primary_border)
+                            .child(
+                                text(move || store.t(banner_key))
+                                    .text_size(px(font_size::CAPTION))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent_ink),
+                            ),
+                    )
+                }
+                AppUpdateState::Failed { message, .. } => Some(
+                    view()
+                        .w_full()
+                        .p(px(12.0))
+                        .rounded(px(radius::CONTROL))
+                        .bg(theme::status_error_tint)
+                        .child(
+                            text(message.clone())
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(theme::status_error),
+                        ),
+                ),
+                _ => None,
+            };
+
+            let footer = match &state {
+                AppUpdateState::Downloading { .. } => view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        app_button(
+                            ButtonKind::Default,
+                            ButtonSize::Md,
+                            move || SharedString::from(store.t("action.cancel")),
+                            move || store.cancel_app_update(),
+                        )
+                        .test_id("app-update-cancel-btn"),
+                    ),
+                AppUpdateState::Installing { .. } => view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        app_button(
+                            ButtonKind::Primary,
+                            ButtonSize::Md,
+                            move || SharedString::from(store.t("update.installing")),
+                            || {},
+                        )
+                        .disabled(true),
+                    ),
+                AppUpdateState::ReadyToRestart { relaunch, .. } => match relaunch {
+                    RelaunchStrategy::WindowsInstallerLaunched => view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(app_button(
+                            ButtonKind::Primary,
+                            ButtonSize::Md,
+                            move || SharedString::from(store.t("update.done")),
+                            move || store.close_modal(),
+                        )),
+                    RelaunchStrategy::NshRestart | RelaunchStrategy::LinuxAppImage(_) => view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(app_button(
+                            ButtonKind::Default,
+                            ButtonSize::Md,
+                            move || SharedString::from(store.t("update.later")),
+                            move || store.close_modal(),
+                        ))
+                        .child(
+                            app_button(
+                                ButtonKind::Primary,
+                                ButtonSize::Md,
+                                move || SharedString::from(store.t("update.restart_now")),
+                                move || store.restart_for_app_update(),
+                            )
+                            .test_id("app-update-restart-btn"),
+                        ),
+                },
+                _ => {
+                    let release_url = info.release_url.clone();
+                    let external_url = info.primary_external_url().to_owned();
+                    let show_separate_release_btn = can_self_update || external_url != release_url;
+                    let mut row = view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            app_button(
+                                ButtonKind::Default,
+                                ButtonSize::Md,
+                                move || SharedString::from(store.t("update.later")),
+                                move || store.close_modal(),
+                            )
+                            .test_id("app-update-later-btn"),
+                        );
+
+                    if show_separate_release_btn {
+                        let rel = release_url.clone();
+                        row = row.child(
+                            app_button(
+                                ButtonKind::Ghost,
+                                ButtonSize::Md,
+                                move || SharedString::from(store.t("update.view_release")),
+                                move || store.open_app_update_url(rel.clone()),
+                            )
+                            .test_id("app-update-release-btn"),
+                        );
+                    }
+
+                    if can_self_update {
+                        row = row.child(
+                            app_button(
+                                ButtonKind::Primary,
+                                ButtonSize::Md,
+                                move || SharedString::from(store.t("update.install_now")),
+                                move || store.start_app_self_update(),
+                            )
+                            .test_id("app-update-install-btn"),
+                        );
+                    } else {
+                        let dl = external_url.clone();
+                        row = row.child(
+                            app_button(
+                                ButtonKind::Primary,
+                                ButtonSize::Md,
+                                move || SharedString::from(store.t("update.download")),
+                                move || store.open_app_update_url(dl.clone()),
+                            )
+                            .test_id("app-update-download-btn"),
+                        );
+                    }
+                    row
+                }
+            };
+
+            let mut col = view()
+                .w_full()
+                .gap(px(14.0))
+                .child(header_card)
+                .child(notes_card);
+            if let Some(status) = status_section {
+                col = col.child(status);
+            }
+            col.child(footer).into_element()
+        }))
 }
 
 fn export_backup_action(store: AppStore) {
