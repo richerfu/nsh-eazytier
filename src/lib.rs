@@ -42,6 +42,7 @@ pub fn root_app() -> View {
 pub fn root_app_with_store(store: AppStore) -> View {
     provide_store(store);
     store.start_telemetry_loop();
+    store.start_app_update_background_tasks();
 
     let main_window_ref: Stored<Option<WindowRef>> = stored(None);
     let show_main: Rc<dyn Fn()> = Rc::new(move || {

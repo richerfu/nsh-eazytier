@@ -65,7 +65,7 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["desktop-runner", "highlight", "embedded-easytier"]
+default = ["desktop-runner", "highlight", "embedded-easytier", "update"]
 # Enables the standalone `easytier-gui` native desktop binary (`src/main.rs`).
 # Disable (`--no-default-features --lib`) when cross-checking the pure-Rust library crate
 # across all 6 target triples without target C/C++ toolchains or GTK4 pkg-config sysroots.
@@ -73,6 +73,13 @@ desktop-runner = [
     "dep:nsh-platform-macos",
     "dep:nsh-platform-windows",
     "dep:nsh-platform-linux",
+]
+# Enables desktop-only GitHub Release update checking and in-place self-updates
+# (`Windows`, `Linux`, and `macOS` only; compiled out completely on HarmonyOS, iOS, and Android).
+update = [
+    "dep:ureq",
+    "dep:sha2",
+    "dep:zip",
 ]
 # Enables TOML syntax highlighting via `syntect` / `onig_sys` (C library).
 # Enabled by default (and by `nsh package` runners); omit via `--no-default-features`
@@ -127,6 +134,12 @@ nsh-platform-windows = { workspace = true, optional = true }
 # Excludes HarmonyOS (target_os = "linux", target_env = "ohos"); Android uses target_os = "android".
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 nsh-platform-linux = { workspace = true, optional = true }
+
+# Desktop-only app update checker & self-updater dependencies (never linked on HarmonyOS / iOS / Android).
+[target.'cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier", "gzip", "json"], optional = true }
+sha2 = { version = "0.10", optional = true }
+zip = { version = "8", default-features = false, features = ["deflate"], optional = true }
 
 [dev-dependencies]
 nsh-engine.workspace = true

@@ -30,6 +30,17 @@ use crate::platform::{
 };
 use crate::state::i18n::translate;
 use crate::state::telemetry::{apply_stale_heartbeat_guard, shared_tokio_runtime};
+#[cfg(all(
+    feature = "update",
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
+use crate::state::updater::{
+    self, AppUpdateState, RelaunchStrategy, UpdateCheckOutcome, UpdateError, UpdateProgress,
+};
 
 // ============================================================================
 // Navigation, Filter, Modal & Toast Enums
@@ -264,6 +275,7 @@ pub enum ModalKind {
         instance_id: Uuid,
     },
     OrphanRecovery,
+    AppUpdate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,6 +309,24 @@ struct StoreServices {
     log_store: Mutex<LogStore>,
     next_toast_id: Mutex<u64>,
     telemetry_started: Mutex<bool>,
+    #[cfg(all(
+        feature = "update",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
+    ))]
+    app_update_progress: Mutex<Option<Arc<UpdateProgress>>>,
+    #[cfg(all(
+        feature = "update",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
+    ))]
+    app_update_started: Mutex<bool>,
 }
 
 // ============================================================================
@@ -389,6 +419,17 @@ pub struct AppStore {
     pub hero_menu_open: Signal<bool>,
     pub accent_citrus: Signal<bool>,
     pub toasts: Signal<Vec<ToastItem>>,
+
+    // Desktop-only App Updates (`Windows` / `Linux` / `macOS`)
+    #[cfg(all(
+        feature = "update",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
+    ))]
+    pub app_update_state: Signal<AppUpdateState>,
 
     // Settings
     pub settings: Signal<AppSettings>,
@@ -566,6 +607,24 @@ impl AppStore {
             log_store: Mutex::new(log_store),
             next_toast_id: Mutex::new(1),
             telemetry_started: Mutex::new(false),
+            #[cfg(all(
+                feature = "update",
+                any(
+                    target_os = "macos",
+                    target_os = "windows",
+                    all(target_os = "linux", not(target_env = "ohos"))
+                )
+            ))]
+            app_update_progress: Mutex::new(None),
+            #[cfg(all(
+                feature = "update",
+                any(
+                    target_os = "macos",
+                    target_os = "windows",
+                    all(target_os = "linux", not(target_env = "ohos"))
+                )
+            ))]
+            app_update_started: Mutex::new(false),
         });
 
         let mut initial_states = HashMap::new();
@@ -648,6 +707,15 @@ impl AppStore {
             // v3 default: NSH Grass-Green (`#c6ef6a` / `#c4ec6a`)
             accent_citrus: signal(true),
             toasts: signal(Vec::new()),
+            #[cfg(all(
+                feature = "update",
+                any(
+                    target_os = "macos",
+                    target_os = "windows",
+                    all(target_os = "linux", not(target_env = "ohos"))
+                )
+            ))]
+            app_update_state: signal(AppUpdateState::Idle),
             settings: signal(persisted.settings),
         };
 
@@ -735,6 +803,20 @@ impl AppStore {
         self.target_platform
     }
 
+    /// Returns `true` strictly on traditional desktop operating systems (`Windows`, `Linux`,
+    /// `macOS`) when compiled with the `update` feature. Always returns `false` on HarmonyOS
+    /// (including 2-in-1), iOS, and Android.
+    pub fn supports_app_updates(&self) -> bool {
+        cfg!(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        )) && self.platform_caps.supports_app_updates
+    }
+
     pub fn language(&self) -> Language {
         self.settings.get().language
     }
@@ -745,6 +827,22 @@ impl AppStore {
 
     pub fn t_untracked(&self, key: &str) -> &'static str {
         translate(self.settings.get_untracked().language, key)
+    }
+
+    pub fn t_fmt(&self, key: &str, args: &[(&str, &str)]) -> String {
+        let mut out = self.t(key).to_owned();
+        for (name, val) in args {
+            out = out.replace(&format!("{{{name}}}"), val);
+        }
+        out
+    }
+
+    pub fn t_fmt_untracked(&self, key: &str, args: &[(&str, &str)]) -> String {
+        let mut out = self.t_untracked(key).to_owned();
+        for (name, val) in args {
+            out = out.replace(&format!("{{{name}}}"), val);
+        }
+        out
     }
 
     pub fn is_privacy_masked(&self) -> bool {
@@ -4051,11 +4149,444 @@ impl AppStore {
     /// Deterministic modal/sheet dismissal: clears `active_modal`, wipes `modal_field_errors`,
     /// and bumps `modal_session_gen` so every modal form input resets cleanly on Cancel/Submit.
     pub fn close_modal(&self) {
+        #[cfg(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        ))]
+        if matches!(self.active_modal.get_untracked(), ModalKind::AppUpdate)
+            && self
+                .app_update_state
+                .with_untracked(AppUpdateState::is_installing)
+        {
+            return;
+        }
         batch(|| {
             self.active_modal.set(ModalKind::None);
             self.modal_field_errors.set(BTreeMap::new());
             self.modal_session_gen.update(|g| *g = g.wrapping_add(1));
         });
+    }
+
+    /// Opens the desktop-only Software Update modal. Strict no-op on HarmonyOS, iOS, and Android.
+    pub fn open_app_update_modal(&self) {
+        if !self.supports_app_updates() {
+            return;
+        }
+        batch(|| {
+            self.desktop_settings_open.set(false);
+            self.command_open.set(false);
+            self.hero_menu_open.set(false);
+            self.modal_field_errors.set(BTreeMap::new());
+            self.modal_session_gen.update(|g| *g = g.wrapping_add(1));
+            self.active_modal.set(ModalKind::AppUpdate);
+        });
+    }
+
+    /// Runs desktop-only stale-update cleanup and optional cooldown-throttled startup update check.
+    /// Strict no-op on HarmonyOS (including 2-in-1), iOS, and Android.
+    pub fn start_app_update_background_tasks(&self) {
+        #[cfg(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        ))]
+        {
+            if !self.supports_app_updates() {
+                return;
+            }
+            let svc = self.svc();
+            if let Ok(mut started) = svc.app_update_started.lock() {
+                if *started {
+                    return;
+                }
+                *started = true;
+            }
+
+            std::thread::spawn(updater::cleanup_stale_update_artifacts);
+
+            if updater::should_auto_check_on_startup() {
+                let stamp_path = self.update_check_stamp_path();
+                if updater::is_auto_check_due(&stamp_path, updater::AUTO_CHECK_COOLDOWN) {
+                    let store = *self;
+                    self.spawn_app(async move {
+                        timer(Duration::from_secs(4)).await;
+                        store.check_app_update(false);
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "update",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
+    ))]
+    fn update_check_stamp_path(&self) -> std::path::PathBuf {
+        self.svc().storage.base_dir().join("last-update-check")
+    }
+
+    /// Checks GitHub Releases for a newer desktop version (`Windows`, `Linux`, `macOS` only).
+    ///
+    /// Strict no-op on HarmonyOS, iOS, and Android.
+    pub fn check_app_update(&self, interactive: bool) {
+        #[cfg(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        ))]
+        {
+            if !self.supports_app_updates() {
+                return;
+            }
+            match self.app_update_state.get_untracked() {
+                AppUpdateState::Checking => return,
+                AppUpdateState::Downloading { .. }
+                | AppUpdateState::Installing { .. }
+                | AppUpdateState::ReadyToRestart { .. } => {
+                    if interactive {
+                        self.open_app_update_modal();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+
+            self.app_update_state.set(AppUpdateState::Checking);
+            let store = *self;
+            self.spawn_app(async move {
+                let res = blocking(updater::check_for_updates_blocking).await;
+                let stamp_path = store.update_check_stamp_path();
+                match res {
+                    Ok(Ok(UpdateCheckOutcome::UpToDate { current_version })) => {
+                        updater::record_update_check_time(&stamp_path);
+                        store.app_update_state.set(AppUpdateState::UpToDate {
+                            current_version: current_version.clone(),
+                        });
+                        if interactive {
+                            store.show_toast(
+                                "update-check",
+                                ToastKind::Info,
+                                store.t_fmt_untracked(
+                                    "update.up_to_date",
+                                    &[("version", current_version.as_str())],
+                                ),
+                            );
+                        }
+                    }
+                    Ok(Ok(UpdateCheckOutcome::Available(info))) => {
+                        updater::record_update_check_time(&stamp_path);
+                        let info = *info;
+                        let latest = info.latest_version.clone();
+                        store.app_update_state.set(AppUpdateState::Available(info));
+                        if interactive {
+                            store.open_app_update_modal();
+                        } else {
+                            store.show_toast(
+                                "update-available",
+                                ToastKind::Info,
+                                store.t_fmt_untracked(
+                                    "update.available_toast",
+                                    &[("version", latest.as_str())],
+                                ),
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        if interactive {
+                            store.app_update_state.set(AppUpdateState::Failed {
+                                info: None,
+                                message: msg.clone(),
+                            });
+                            store.show_toast(
+                                "update-check-err",
+                                ToastKind::Error,
+                                store.t_fmt_untracked(
+                                    "update.check_failed",
+                                    &[("err", msg.as_str())],
+                                ),
+                            );
+                        } else {
+                            store.app_update_state.set(AppUpdateState::Idle);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if interactive {
+                            store.app_update_state.set(AppUpdateState::Failed {
+                                info: None,
+                                message: msg.clone(),
+                            });
+                            store.show_toast(
+                                "update-check-err",
+                                ToastKind::Error,
+                                store.t_fmt_untracked(
+                                    "update.check_failed",
+                                    &[("err", msg.as_str())],
+                                ),
+                            );
+                        } else {
+                            store.app_update_state.set(AppUpdateState::Idle);
+                        }
+                    }
+                }
+            });
+        }
+        #[cfg(not(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        )))]
+        {
+            let _ = interactive;
+        }
+    }
+
+    /// Starts downloading, SHA-256 verifying, and installing a desktop self-update.
+    /// Strict no-op on HarmonyOS, iOS, and Android.
+    pub fn start_app_self_update(&self) {
+        #[cfg(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        ))]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            if !self.supports_app_updates() {
+                return;
+            }
+            let info = match self.app_update_state.get_untracked() {
+                AppUpdateState::Available(info)
+                | AppUpdateState::Failed {
+                    info: Some(info), ..
+                } => info,
+                _ => return,
+            };
+            if !info.can_self_update() {
+                self.open_app_update_url(info.primary_external_url().to_owned());
+                return;
+            }
+
+            let progress = Arc::new(UpdateProgress::new(info.asset_size()));
+            if let Ok(mut slot) = self.svc().app_update_progress.lock() {
+                *slot = Some(Arc::clone(&progress));
+            }
+            self.app_update_state.set(AppUpdateState::Downloading {
+                info: info.clone(),
+                downloaded: 0,
+                total: info.asset_size(),
+            });
+
+            let result_slot: Arc<Mutex<Option<Result<RelaunchStrategy, UpdateError>>>> =
+                Arc::new(Mutex::new(None));
+            let done_flag = Arc::new(AtomicBool::new(false));
+
+            let worker_info = info.clone();
+            let worker_progress = Arc::clone(&progress);
+            let worker_result = Arc::clone(&result_slot);
+            let worker_done = Arc::clone(&done_flag);
+
+            std::thread::spawn(move || {
+                let outcome = updater::download_and_install_update(&worker_info, &worker_progress);
+                if let Ok(mut guard) = worker_result.lock() {
+                    *guard = Some(outcome);
+                }
+                worker_done.store(true, Ordering::Release);
+            });
+
+            let store = *self;
+            self.spawn_app(async move {
+                let mut last_downloaded = u64::MAX;
+                let mut last_total = None;
+                let mut last_phase = u8::MAX;
+
+                while !done_flag.load(Ordering::Acquire) {
+                    let (downloaded, total, phase) = progress.snapshot();
+                    if downloaded != last_downloaded || total != last_total || phase != last_phase {
+                        last_downloaded = downloaded;
+                        last_total = total;
+                        last_phase = phase;
+                        if phase == UpdateProgress::PHASE_INSTALLING {
+                            store
+                                .app_update_state
+                                .set(AppUpdateState::Installing { info: info.clone() });
+                        } else {
+                            store.app_update_state.set(AppUpdateState::Downloading {
+                                info: info.clone(),
+                                downloaded,
+                                total,
+                            });
+                        }
+                    }
+                    timer(Duration::from_millis(80)).await;
+                }
+
+                if let Ok(mut slot) = store.svc().app_update_progress.lock() {
+                    *slot = None;
+                }
+                let outcome = result_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+                    .unwrap_or_else(|| {
+                        Err(UpdateError::Install(
+                            "update worker exited unexpectedly".into(),
+                        ))
+                    });
+
+                match outcome {
+                    Ok(relaunch) => {
+                        store.app_update_state.set(AppUpdateState::ReadyToRestart {
+                            info: info.clone(),
+                            relaunch: relaunch.clone(),
+                        });
+                        match relaunch {
+                            RelaunchStrategy::WindowsInstallerLaunched => {
+                                store.show_toast(
+                                    "update-installer",
+                                    ToastKind::Info,
+                                    store.t_untracked("update.installer_launched"),
+                                );
+                            }
+                            RelaunchStrategy::NshRestart | RelaunchStrategy::LinuxAppImage(_) => {
+                                if let Err(err) = updater::trigger_relaunch(&relaunch) {
+                                    let msg = err.to_string();
+                                    store.show_toast(
+                                        "update-install-err",
+                                        ToastKind::Error,
+                                        store.t_fmt_untracked(
+                                            "update.install_failed",
+                                            &[("err", msg.as_str())],
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(UpdateError::Cancelled) => {
+                        store.app_update_state.set(AppUpdateState::Available(info));
+                        store.show_toast(
+                            "update-cancelled",
+                            ToastKind::Info,
+                            store.t_untracked("update.cancelled"),
+                        );
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        store.app_update_state.set(AppUpdateState::Failed {
+                            info: Some(info),
+                            message: msg.clone(),
+                        });
+                        store.show_toast(
+                            "update-install-err",
+                            ToastKind::Error,
+                            store.t_fmt_untracked(
+                                "update.install_failed",
+                                &[("err", msg.as_str())],
+                            ),
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// Cancels an active in-progress update download (before atomic installation starts).
+    pub fn cancel_app_update(&self) {
+        #[cfg(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        ))]
+        if self.supports_app_updates()
+            && let Ok(slot) = self.svc().app_update_progress.lock()
+            && let Some(progress) = slot.as_ref()
+        {
+            progress.cancel();
+        }
+    }
+
+    /// Re-triggers post-update application restart when in [`AppUpdateState::ReadyToRestart`].
+    pub fn restart_for_app_update(&self) {
+        #[cfg(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        ))]
+        if self.supports_app_updates()
+            && let AppUpdateState::ReadyToRestart { relaunch, .. } =
+                self.app_update_state.get_untracked()
+            && let Err(err) = updater::trigger_relaunch(&relaunch)
+        {
+            let msg = err.to_string();
+            self.show_toast(
+                "update-install-err",
+                ToastKind::Error,
+                self.t_fmt_untracked("update.install_failed", &[("err", msg.as_str())]),
+            );
+        }
+    }
+
+    /// Opens an update download or GitHub Release URL in the system browser after scheme validation.
+    pub fn open_app_update_url(&self, url: String) {
+        #[cfg(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        ))]
+        {
+            if !self.supports_app_updates() {
+                return;
+            }
+            let (_, allow_local_http) = updater::configured_release_api_url();
+            if !updater::is_allowed_update_url(&url, allow_local_http) {
+                return;
+            }
+            self.spawn_app(async move {
+                let _ = open_url(url).await;
+            });
+        }
+        #[cfg(not(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        )))]
+        {
+            let _ = url;
+        }
     }
 
     /// Opens an arbitrary [`ModalKind`] with a fresh `modal_session_gen` and cleared field errors.

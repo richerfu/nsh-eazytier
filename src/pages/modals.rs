@@ -48,6 +48,15 @@ enum ActiveModalSurface {
     DesktopPrivilegePrompt(Uuid),
     RenameProfile(Uuid),
     OrphanRecovery,
+    #[cfg(all(
+        feature = "update",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
+    ))]
+    AppUpdate,
 }
 
 /// Mounts the currently active modal / sheet / action sheet over the app shell.
@@ -155,6 +164,16 @@ pub fn active_modal_overlay(store: AppStore, _form: DeviceForm) -> View {
         }
         ModalKind::RenameProfile { id } => ActiveModalSurface::RenameProfile(id),
         ModalKind::OrphanRecovery => ActiveModalSurface::OrphanRecovery,
+        #[cfg(all(
+            feature = "update",
+            any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            )
+        ))]
+        ModalKind::AppUpdate if store.supports_app_updates() => ActiveModalSurface::AppUpdate,
+        ModalKind::AppUpdate => ActiveModalSurface::None,
     });
 
     view().child(dynamic(move || {
@@ -624,6 +643,25 @@ pub fn active_modal_overlay(store: AppStore, _form: DeviceForm) -> View {
                 move || SharedString::from(store.t("action.cleanup_recover")),
                 move || store.close_modal(),
                 move || store.clear_orphan_recovery_fence(),
+            )
+            .into_element(),
+
+            #[cfg(all(
+                feature = "update",
+                any(
+                    target_os = "macos",
+                    target_os = "windows",
+                    all(target_os = "linux", not(target_env = "ohos"))
+                )
+            ))]
+            ActiveModalSurface::AppUpdate => adaptive_dialog(
+                true,
+                DialogSize::Md,
+                move || SharedString::from(store.t("update.modal.title")),
+                None,
+                move || store.close_modal(),
+                move || crate::pages::settings::app_update_modal(store),
+                None::<fn() -> View>,
             )
             .into_element(),
         })

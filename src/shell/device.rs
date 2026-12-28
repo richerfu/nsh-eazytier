@@ -350,6 +350,14 @@ fn global_command_palette(store: AppStore, form: Memo<DeviceForm>) -> impl IntoE
             .keywords(["theme", "dark", "light", "外观", "深色", "浅色"]),
         );
 
+        if store.supports_app_updates() {
+            list.push(
+                CommandItem::new("action:check_updates", store.t("update.check"))
+                    .group(grp_prefs)
+                    .keywords(["update", "upgrade", "version", "检查更新", "更新", "版本"]),
+            );
+        }
+
         if store.driver_kind.get().is_simulated() {
             list.push(
                 CommandItem::new(
@@ -443,6 +451,9 @@ fn global_command_palette(store: AppStore, form: Memo<DeviceForm>) -> impl IntoE
                             ThemeMode::Dark => ThemeMode::System,
                         };
                     });
+                }
+                "action:check_updates" => {
+                    store.check_app_update(true);
                 }
                 _ => {}
             }
