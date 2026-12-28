@@ -463,11 +463,72 @@ fn global_command_palette(store: AppStore, form: Memo<DeviceForm>) -> impl IntoE
 }
 
 /// Adaptive non-blocking Tips overlay (`z_index(10_000)`):
-/// - **Phone (`DeviceForm::Phone`)**: Top-Center (`Anchor::TopCenter`), `safe_area().top + 10pt`,
-///   renders above open Bottom Sheets (`sheet()`).
-/// - **Desktop & Pad (`!is_phone`)**: Top-Right (`Anchor::TopRight`), clear of window chrome and
-///   centered dialogs/command palette, and also mounted inside open `dialog()` / `settings_window`
-///   layers so validation & action tips always appear crisply ABOVE dark scrims.
+/// Computes the top inset (`pt`) for the floating Tips/Toast overlay across all form factors.
+///
+/// - **Phone (`DeviceForm::Phone`)**: Anchors snugly right below the status-bar safe area
+///   (`safe_top + 8pt`) across root tabs, pushed sub-pages, and open Bottom Sheets so tips never
+///   drift halfway down the screen on phones with tall status bars / notches / punch-holes. Only
+///   the Phone Config Editor root header (which has both left `取消` and right `保存` buttons)
+///   clears below its compact header (`safe_top + 46pt`).
+/// - **Pad (`DeviceForm::Pad`)**: Anchors cleanly in the Top-Right safe zone (`top_inset + 12pt`)
+///   instead of floating 108pt+ down into tablet content.
+/// - **Desktop (`DeviceForm::Desktop`)**: Clears the 44pt window header / caption controls
+///   (`>= 52pt` inside modals/Preferences, `>= 108pt` on the main workspace to clear the Hero
+///   top-right MasterSwitch).
+pub(crate) fn toast_top_clearance(
+    form: DeviceForm,
+    safe_top: f32,
+    titlebar_top: f32,
+    in_modal_or_prefs: bool,
+    on_phone_editor_root: bool,
+) -> f32 {
+    if form.is_phone() {
+        if !in_modal_or_prefs && on_phone_editor_root {
+            safe_top + 46.0
+        } else {
+            safe_top + 8.0
+        }
+    } else if form.is_desktop() {
+        if in_modal_or_prefs {
+            // Clear both macOS 38pt bar and Windows/Linux/2-in-1 top-right caption controls
+            titlebar_top.max(44.0) + 8.0
+        } else {
+            // Sit cleanly below 44pt header/caption controls & Hero top-right MasterSwitch
+            (titlebar_top.max(44.0) + 64.0).max(108.0)
+        }
+    } else {
+        // Pad / Foldable Tablet: sit crisply near the Top-Right safe area
+        safe_top.max(titlebar_top) + 12.0
+    }
+}
+
+/// Computes the Tip card width (`pt`): on pushed Phone sub-pages (where a left `‹` Back button
+/// sits at `x: 6..40`), keeps the centered pill narrow enough (`window_w - 104pt`, clamped to
+/// `210..280pt`) so Back remains 100% uncovered and tappable even while a tip is displayed.
+pub(crate) fn toast_width_pt(
+    is_phone: bool,
+    window_w: f32,
+    in_modal_or_prefs: bool,
+    phone_has_back_btn: bool,
+) -> f32 {
+    if is_phone {
+        if !in_modal_or_prefs && phone_has_back_btn {
+            (window_w - 104.0).clamp(210.0, 280.0)
+        } else {
+            (window_w - 32.0).clamp(220.0, 340.0)
+        }
+    } else {
+        (window_w - 32.0).clamp(220.0, 320.0)
+    }
+}
+
+/// Global adaptive Tips/Toast overlay (`顶部 tips` — Top-Center on Phone; Top-Right on Desktop/Pad):
+/// - **Phone (`DeviceForm::Phone`)**: Top-Center (`Anchor::TopCenter`), `safe_area().top + 8pt`,
+///   leaving pushed-page `‹` Back uncovered while keeping tips crisp and high near the status bar.
+/// - **Pad (`DeviceForm::Pad`)**: Top-Right (`Anchor::TopRight`), `safe_area().top + 12pt`.
+/// - **Desktop (`DeviceForm::Desktop`)**: Top-Right (`Anchor::TopRight`), clear of window chrome
+///   and centered dialogs/command palette, and also mounted inside open `dialog()` /
+///   `settings_window` layers so validation & action tips always appear crisply ABOVE dark scrims.
 pub fn store_toast_overlay(store: AppStore) -> impl IntoElement {
     let stack_state = ToastStackState::new();
     let form = computed(theme::detect_device_form);
@@ -495,23 +556,22 @@ pub fn store_toast_overlay(store: AppStore) -> impl IntoElement {
                 let in_modal_or_prefs = store.active_modal.get() != ModalKind::None
                     || store.command_open.get()
                     || store.desktop_settings_open.get();
-                let top_clear = if f.is_phone() {
-                    if !in_modal_or_prefs && !store.phone_stack.with(|s| s.is_empty()) {
-                        // Sit cleanly below 48pt Phone NavStack / Editor top bar (`phone-back-btn` / `保存`)
-                        safe_area().top.0 + 52.0
-                    } else {
-                        safe_area().top.0 + 10.0
-                    }
-                } else if in_modal_or_prefs {
-                    // Clear both macOS 38pt bar and Windows/Linux/2-in-1 top-right caption controls
-                    title_bar_insets().top.0.max(44.0) + 8.0
-                } else if f.is_desktop() {
-                    // Sit cleanly below 44pt header/caption controls & Hero top-right MasterSwitch
-                    (title_bar_insets().top.0.max(44.0) + 64.0).max(108.0)
-                } else {
-                    (safe_area().top.0.max(title_bar_insets().top.0) + 64.0).max(108.0)
-                };
-                px(top_clear)
+                let on_phone_editor_root = store.phone_stack.with(|s| {
+                    matches!(
+                        s.last(),
+                        Some(crate::state::PhoneRoute::Editor {
+                            page: crate::state::PhoneEditorPage::Root,
+                            ..
+                        })
+                    )
+                });
+                px(toast_top_clearance(
+                    f,
+                    safe_area().top.0,
+                    title_bar_insets().top.0,
+                    in_modal_or_prefs,
+                    on_phone_editor_root,
+                ))
             })
             .justify_start();
 
@@ -538,8 +598,25 @@ pub fn store_toast_overlay(store: AppStore) -> impl IntoElement {
                     }
                 })
                 .w(move || {
-                    let max_w = if is_phone { 360.0 } else { 320.0 };
-                    px((window().width.0 - 32.0).clamp(220.0, max_w))
+                    let in_modal_or_prefs = store.active_modal.get() != ModalKind::None
+                        || store.command_open.get()
+                        || store.desktop_settings_open.get();
+                    let phone_has_back_btn = store.phone_stack.with(|s| {
+                        s.len() > 1
+                            && !matches!(
+                                s.last(),
+                                Some(crate::state::PhoneRoute::Editor {
+                                    page: crate::state::PhoneEditorPage::Root,
+                                    ..
+                                })
+                            )
+                    });
+                    px(toast_width_pt(
+                        is_phone,
+                        window().width.0,
+                        in_modal_or_prefs,
+                        phone_has_back_btn,
+                    ))
                 })
                 .child(each(
                     store.toasts,
@@ -610,4 +687,37 @@ pub fn store_toast_overlay(store: AppStore) -> impl IntoElement {
         )
         .into_element()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_top_clearance_keeps_mobile_and_pad_high_while_clearing_desktop_chrome() {
+        // Real Mate 60 Pro / iPhone safe area (48pt): Phone stays snugly at safe_top + 8pt (56pt)
+        assert_eq!(toast_top_clearance(DeviceForm::Phone, 48.0, 0.0, false, false), 56.0);
+        assert_eq!(toast_top_clearance(DeviceForm::Phone, 48.0, 0.0, true, false), 56.0);
+        assert_eq!(toast_top_clearance(DeviceForm::Phone, 0.0, 0.0, false, false), 8.0);
+        assert_eq!(toast_top_clearance(DeviceForm::Phone, 48.0, 0.0, false, true), 94.0);
+
+        // Centered pill on 360pt/390pt pushed Phone pages keeps left `‹` Back (`x: 6..40`) uncovered
+        assert_eq!(toast_width_pt(true, 360.0, false, true), 256.0);
+        assert_eq!(toast_width_pt(true, 390.0, false, true), 280.0);
+        assert_eq!(toast_width_pt(true, 390.0, true, true), 340.0);
+
+        // Tablet / Foldable Pad: crisp Top-Right safe clearance instead of >=108pt
+        assert_eq!(
+            toast_top_clearance(DeviceForm::Pad { landscape: false }, 28.0, 0.0, false, false),
+            40.0
+        );
+        assert_eq!(
+            toast_top_clearance(DeviceForm::Pad { landscape: true }, 0.0, 0.0, false, false),
+            12.0
+        );
+
+        // Desktop: clears 44pt header/caption controls & Hero top-right MasterSwitch
+        assert_eq!(toast_top_clearance(DeviceForm::Desktop, 0.0, 38.0, true, false), 52.0);
+        assert_eq!(toast_top_clearance(DeviceForm::Desktop, 0.0, 38.0, false, false), 108.0);
+    }
 }

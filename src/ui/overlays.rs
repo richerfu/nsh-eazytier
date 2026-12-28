@@ -1087,22 +1087,33 @@ pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
         controller.advance();
     });
 
-    let placement = move || {
-        if theme::detect_device_form().is_phone() {
+    let is_phone = computed(|| theme::detect_device_form().is_phone());
+
+    dynamic(move || {
+        let phone = is_phone.get();
+        let placement = if phone {
             Anchor::TopCenter
         } else {
             Anchor::TopRight
-        }
-    };
+        };
 
-    overlay()
-        .z_index(10_000)
-        .inset_0()
-        .pointer_events(PointerEvents::BoxNone)
-        .p_4()
-        .pt(move || px(safe_area().top.0 + 12.0))
-        .items_end()
-        .justify_start()
+        let host = overlay()
+            .z_index(10_000)
+            .inset_0()
+            .pointer_events(PointerEvents::BoxNone)
+            .px_4()
+            .pt(move || {
+                let offset = if phone { 8.0 } else { 12.0 };
+                px(safe_area().top.0 + offset)
+            })
+            .justify_start();
+        let host = if phone {
+            host.items_center()
+        } else {
+            host.items_end()
+        };
+
+        host
         .child(
             toast_stack()
                 .placement(placement)
@@ -1166,4 +1177,6 @@ pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
                     },
                 )),
         )
+        .into_element()
+    })
 }

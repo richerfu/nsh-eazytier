@@ -34,7 +34,7 @@ use std::time::Duration;
 use easytier_gui::platform::{InstalledAppEntry, InstalledAppsState};
 use easytier_gui::state::AppStore;
 use easytier_gui_core::{LogLevel, ProfileStorage};
-use nsh_core::geometry::{Bounds, Point, Points, Size};
+use nsh_core::geometry::{Bounds, Edges, Point, Points, Size};
 use nsh_core::platform::{Idiom, Os, ReservedRegion, ReservedRegionKind, ReservedRegions};
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Environment, Root};
@@ -2326,6 +2326,116 @@ fn mobile_and_harmonyos_hide_and_disable_app_updates() {
         );
         app.press_key("escape").unwrap();
     }
+#[test]
+fn mobile_and_pad_tips_anchor_near_top_safe_area_across_routes() {
+    let _guard = IsolatedStateGuard::acquire();
+
+    // Simulate a real HarmonyOS / iOS / Android Phone with a 48pt status-bar safe area:
+    for (phone_os, platform_name) in [
+        (Os::Android, Some("harmonyos")),
+        (Os::Ios, None),
+        (Os::Android, None),
+    ] {
+        let viewport = Size::new(Points(390.0), Points(844.0));
+        let root = Root::of::<easytier_gui::App>()
+            .tokens(easytier_gui::app_tokens())
+            .app_id("com.eazytier.eazytier.test");
+        let env = Environment {
+            window: viewport,
+            os: phone_os,
+            platform: platform_name,
+            idiom: Idiom::Phone,
+            safe_area: Edges {
+                top: Points(48.0),
+                bottom: Points(28.0),
+                left: Points(0.0),
+                right: Points(0.0),
+            },
+            ..Environment::default()
+        };
+        let mut config = EngineConfig::new(root);
+        config.viewport = viewport;
+        config.environment = env;
+        let mut phone = Headless::start(config).unwrap();
+        phone.wait_for("id:shell-phone").unwrap();
+
+        // 1. Pushed sub-page (`设置 -> 隐私与数据备份`): Tip must sit snugly at safe_area.top + 8pt (~56pt),
+        //    NOT pushed down by an extra +52pt (~100pt)!
+        phone.press("id:phone-tab-settings").unwrap();
+        phone.wait_for("id:phone-settings-row-privacy").unwrap();
+        phone.press("id:phone-settings-row-privacy").unwrap();
+        phone.wait_for("id:phone-page-settings-privacy").unwrap();
+        phone.press("text:导出全量备份 (JSON)").unwrap();
+        phone.wait_for("id:top-tip-item").unwrap();
+        let sub_tip = assert_visible_unclipped(&phone, "id:top-tip-item", 200.0, 34.0);
+        let sub_center_x = sub_tip.origin.x.0 + sub_tip.size.width.0 * 0.5;
+        assert!(
+            sub_tip.origin.y.0 >= 48.0 && sub_tip.origin.y.0 <= 64.0,
+            "{phone_os:?} ({platform_name:?}) pushed-page Tip must sit right below 48pt safe area (<=64pt), got {sub_tip:?}"
+        );
+        assert!(
+            (sub_center_x - 195.0).abs() < 20.0,
+            "{phone_os:?} Tip must be Top-Center aligned, got {sub_tip:?}"
+        );
+        // Pushed-page `‹` Back button must stay uncovered and tappable even while the Top Tip is visible!
+        phone.press("id:phone-back-btn").unwrap();
+        phone.wait_for("id:phone-tab-bar").unwrap();
+        if phone.screen().matches("id:top-tip-item").unwrap() {
+            phone.press("id:top-tip-item").unwrap();
+            phone
+                .wait_for_gone("id:top-tip-item", GONE_TIMEOUT)
+                .unwrap();
+        }
+
+        // 2. Open Bottom Sheet (`+ 新建` empty submit): Tip sits at the exact same snug top band!
+        phone.press("id:phone-tab-networks").unwrap();
+        phone.press("id:phone-header-new-btn").unwrap();
+        phone.wait_for("id:modal-qc-name-input").unwrap();
+        phone.press("id:modal-new-import-submit").unwrap();
+        phone.wait_for("id:top-tip-item").unwrap();
+        let sheet_tip = assert_visible_unclipped(&phone, "id:top-tip-item", 200.0, 34.0);
+        assert!(
+            sheet_tip.origin.y.0 >= 48.0 && sheet_tip.origin.y.0 <= 64.0,
+            "{phone_os:?} ({platform_name:?}) sheet Tip must sit right below 48pt safe area (<=64pt), got {sheet_tip:?}"
+        );
+    }
+
+    // 3. Pad Portrait (`768x1024`, 28pt status bar): Top-Right tip sits cleanly near top (<=52pt),
+    //    not pushed down to >=108pt!
+    let pad_vp = Size::new(Points(768.0), Points(1024.0));
+    let pad_root = Root::of::<easytier_gui::App>()
+        .tokens(easytier_gui::app_tokens())
+        .app_id("com.eazytier.eazytier.test");
+    let pad_env = Environment {
+        window: pad_vp,
+        os: Os::Android,
+        platform: Some("harmonyos"),
+        idiom: Idiom::Pad,
+        safe_area: Edges {
+            top: Points(28.0),
+            bottom: Points(20.0),
+            left: Points(0.0),
+            right: Points(0.0),
+        },
+        ..Environment::default()
+    };
+    let mut pad_cfg = EngineConfig::new(pad_root);
+    pad_cfg.viewport = pad_vp;
+    pad_cfg.environment = pad_env;
+    let mut pad = Headless::start(pad_cfg).unwrap();
+    pad.wait_for("id:shell-pad-portrait").unwrap();
+    pad.press("id:pad-nav-settings").unwrap();
+    pad.wait_for("id:pad-settings-category-tabs").unwrap();
+    pad.press("id:pad-settings-category-tabs >> text:隐私与备份")
+        .unwrap();
+    pad.wait_for("text:导出 JSON").unwrap();
+    pad.press("text:导出 JSON").unwrap();
+    pad.wait_for("id:top-tip-item").unwrap();
+    let pad_tip = assert_visible_unclipped(&pad, "id:top-tip-item", 180.0, 34.0);
+    assert!(
+        pad_tip.origin.y.0 >= 28.0 && pad_tip.origin.y.0 <= 52.0,
+        "Pad Top-Right Tip must sit cleanly near top safe area (<=52pt), got {pad_tip:?}"
+    );
 }
 
 #[test]
