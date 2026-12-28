@@ -97,6 +97,9 @@ pub struct PlatformCapabilities {
     pub supports_socket_mark: bool,
     /// macOS / Windows / Linux background daemon/service installation.
     pub supports_service_mode: bool,
+    /// macOS / Windows / Linux in-app update checking and desktop self-updates
+    /// (`false` on HarmonyOS including 2-in-1, iOS, and Android).
+    pub supports_app_updates: bool,
     /// macOS / Windows / Linux + HarmonyOS 2-in-1 (`HmsTrayProvider`).
     pub supports_system_tray: bool,
     /// `true` on macOS: omit `Tray::tooltip` to avoid upstream `NSToolTipManager` freeze (`#2918`).
@@ -128,6 +131,7 @@ impl PlatformCapabilities {
                 supports_udp_broadcast_relay: false,
                 supports_socket_mark: false,
                 supports_service_mode: true,
+                supports_app_updates: true,
                 supports_system_tray: true,
                 avoid_tray_tooltip: true,
                 supports_live_view: false,
@@ -145,6 +149,7 @@ impl PlatformCapabilities {
                 supports_udp_broadcast_relay: true,
                 supports_socket_mark: false,
                 supports_service_mode: true,
+                supports_app_updates: true,
                 supports_system_tray: true,
                 avoid_tray_tooltip: false,
                 supports_live_view: false,
@@ -162,6 +167,7 @@ impl PlatformCapabilities {
                 supports_udp_broadcast_relay: false,
                 supports_socket_mark: true,
                 supports_service_mode: true,
+                supports_app_updates: true,
                 supports_system_tray: true,
                 avoid_tray_tooltip: false,
                 supports_live_view: false,
@@ -179,6 +185,7 @@ impl PlatformCapabilities {
                 supports_udp_broadcast_relay: false,
                 supports_socket_mark: false,
                 supports_service_mode: false,
+                supports_app_updates: false,
                 supports_system_tray: false,
                 avoid_tray_tooltip: false,
                 supports_live_view: false,
@@ -196,6 +203,7 @@ impl PlatformCapabilities {
                 supports_udp_broadcast_relay: false,
                 supports_socket_mark: false,
                 supports_service_mode: false,
+                supports_app_updates: false,
                 supports_system_tray: false,
                 avoid_tray_tooltip: false,
                 supports_live_view: false,
@@ -213,6 +221,7 @@ impl PlatformCapabilities {
                 supports_udp_broadcast_relay: false,
                 supports_socket_mark: false,
                 supports_service_mode: false,
+                supports_app_updates: false,
                 supports_system_tray: desktop_2in1,
                 avoid_tray_tooltip: false,
                 supports_live_view: true,
@@ -747,6 +756,15 @@ mod tests {
         assert!(PlatformCapabilities::for_platform(TargetPlatform::Windows).supports_udp_broadcast_relay);
         assert!(PlatformCapabilities::for_platform(TargetPlatform::Linux).supports_socket_mark);
         assert_eq!(PlatformCapabilities::for_platform(TargetPlatform::Ios).low_memory_ext_budget_mb, Some(50));
+
+        // Update checking is strictly supported on Windows, Linux, and macOS only.
+        assert!(PlatformCapabilities::for_platform(TargetPlatform::MacOs).supports_app_updates);
+        assert!(PlatformCapabilities::for_platform(TargetPlatform::Windows).supports_app_updates);
+        assert!(PlatformCapabilities::for_platform(TargetPlatform::Linux).supports_app_updates);
+        assert!(!PlatformCapabilities::for_platform(TargetPlatform::Android).supports_app_updates);
+        assert!(!PlatformCapabilities::for_platform(TargetPlatform::Ios).supports_app_updates);
+        assert!(!PlatformCapabilities::for_platform(TargetPlatform::HarmonyOs { desktop_2in1: false }).supports_app_updates);
+        assert!(!PlatformCapabilities::for_platform(TargetPlatform::HarmonyOs { desktop_2in1: true }).supports_app_updates);
     }
 
     #[test]
