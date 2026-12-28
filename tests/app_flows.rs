@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use easytier_gui::platform::{InstalledAppEntry, InstalledAppsState};
 use easytier_gui::state::AppStore;
 use easytier_gui_core::{LogLevel, ProfileStorage};
 use nsh_core::geometry::{Bounds, Point, Points, Size};
@@ -142,6 +143,24 @@ fn FloodedLogsApp() -> impl IntoElement {
         };
         store.push_app_log(lvl, None, format!("synthetic-flood-entry-{i:03}"));
     }
+    store.toasts.set(Vec::new());
+    easytier_gui::root_app_with_store(store)
+}
+
+/// Test root component simulating an Android host that successfully enumerated installed apps.
+#[component]
+fn LoadedAppsAndroidSeed() -> impl IntoElement {
+    let store = AppStore::new();
+    store.installed_apps.set(InstalledAppsState::Loaded(vec![
+        InstalledAppEntry {
+            bundle_id: "com.android.chrome".to_string(),
+            display_name: "Chrome".to_string(),
+        },
+        InstalledAppEntry {
+            bundle_id: "org.mozilla.firefox".to_string(),
+            display_name: "Firefox".to_string(),
+        },
+    ]));
     store.toasts.set(Vec::new());
     easytier_gui::root_app_with_store(store)
 }
@@ -2307,6 +2326,8 @@ fn mobile_and_harmonyos_hide_and_disable_app_updates() {
         );
         app.press_key("escape").unwrap();
     }
+}
+
 #[test]
 fn logs_and_events_secondary_page_layout_pause_state_and_bounded_scroll() {
     let _guard = IsolatedStateGuard::acquire();
@@ -2464,4 +2485,153 @@ fn logs_and_events_secondary_page_layout_pause_state_and_bounded_scroll() {
         pad_vp.size.height.0 <= 365.0,
         "Pad log viewport must stay height-bounded with 260 logs (got {pad_vp:?})"
     );
+}
+
+#[test]
+fn split_tunnel_handles_restricted_and_loaded_app_lists_with_manual_bundle_ids() {
+    let _guard = IsolatedStateGuard::acquire();
+
+    // 1. HarmonyOS 360pt Phone: OS sandbox restricts installed-app enumeration -> honest notice,
+    //    zero fake/placeholder apps, full manual batch entry + validation + remove!
+    let mut hm_phone = start_viewport(
+        360.0,
+        780.0,
+        Os::Android,
+        Some("harmonyos"),
+        Idiom::Phone,
+        ReservedRegions::NONE,
+    );
+    hm_phone.wait_for("id:shell-phone").unwrap();
+    hm_phone.press("id:phone-tab-settings").unwrap();
+    hm_phone.wait_for("id:phone-settings-row-split-tunnel").unwrap();
+    hm_phone.press("id:phone-settings-row-split-tunnel").unwrap();
+    hm_phone.wait_for("id:phone-page-split-tunnel").unwrap();
+
+    hm_phone.press("text:绕过所选应用").unwrap();
+    hm_phone
+        .wait_for("id:split-tunnel-unavailable-notice")
+        .unwrap();
+    hm_phone.wait_for("id:split-tunnel-manual-card").unwrap();
+    hm_phone.wait_for("id:split-tunnel-selected-list").unwrap();
+
+    // Must NEVER display hardcoded fake apps like `com.example.sshclient`
+    let texts = hm_phone.screen().texts();
+    assert!(
+        !texts.iter().any(|t| t.contains("com.example.sshclient")),
+        "HarmonyOS split tunnel must never render fake placeholder apps: {texts:?}"
+    );
+    assert!(
+        !hm_phone
+            .screen()
+            .matches("id:split-tunnel-installed-list")
+            .unwrap(),
+        "Restricted HarmonyOS host returning empty list must not render fake installed-apps picker"
+    );
+
+    // Valid comma-separated batch entry adds both entries cleanly, clears input, and fits inside 360pt
+    hm_phone
+        .type_text(
+            "id:split-tunnel-bundle-input",
+            "com.tencent.wechat, com.huawei.hmos.browser",
+        )
+        .unwrap();
+    hm_phone.press("id:split-tunnel-add-btn").unwrap();
+    hm_phone.wait_for("text:com.tencent.wechat").unwrap();
+    hm_phone.wait_for("text:com.huawei.hmos.browser").unwrap();
+    hm_phone.wait_for("已配置应用 (2)").unwrap();
+
+    // After input auto-clears, invalid bundle ID shows inline error without adding a broken entry
+    hm_phone
+        .type_text("id:split-tunnel-bundle-input", "not_a_package")
+        .unwrap();
+    hm_phone.press("id:split-tunnel-add-btn").unwrap();
+    hm_phone.wait_for("id:split-tunnel-bundle-error").unwrap();
+    hm_phone.wait_for("已配置应用 (2)").unwrap();
+
+    for tid in [
+        "id:split-tunnel-unavailable-notice",
+        "id:split-tunnel-bundle-input",
+        "id:split-tunnel-add-btn",
+        "id:split-tunnel-selected-row >> nth=0",
+    ] {
+        let b = assert_visible_bounds(&hm_phone, tid, 48.0, 24.0);
+        assert!(
+            b.origin.x.0 >= 0.0 && b.origin.x.0 + b.size.width.0 <= 360.5,
+            "360pt Phone `{tid}` must fit cleanly without horizontal overflow: {b:?}"
+        );
+    }
+
+    // Remove first configured entry -> 1 remaining, reflected back on Level-1 Settings row
+    hm_phone.press("id:split-tunnel-remove-btn >> nth=0").unwrap();
+    hm_phone.wait_for("已配置应用 (1)").unwrap();
+    hm_phone.press("id:phone-back-btn").unwrap();
+    hm_phone.wait_for("id:phone-settings-row-split-tunnel").unwrap();
+    hm_phone.wait_for("绕过 1 个").unwrap();
+
+    drop(hm_phone);
+
+    // 2. Android Phone when host returns real installed apps: picker + search + manual entry coexist
+    let mut android = start_viewport_with::<LoadedAppsAndroidSeed>(
+        390.0,
+        844.0,
+        Os::Android,
+        None,
+        Idiom::Phone,
+        ReservedRegions::NONE,
+    );
+    android.wait_for("id:shell-phone").unwrap();
+    android.press("id:phone-tab-settings").unwrap();
+    android.press("id:phone-settings-row-split-tunnel").unwrap();
+    android.wait_for("id:phone-page-split-tunnel").unwrap();
+    android.press("text:仅代理所选应用").unwrap();
+    android.wait_for("id:split-tunnel-installed-list").unwrap();
+    assert!(
+        !android
+            .screen()
+            .matches("id:split-tunnel-unavailable-notice")
+            .unwrap(),
+        "Android with real installed apps must not show unavailable notice"
+    );
+    android.wait_for("text:Chrome").unwrap();
+    android.wait_for("text:Firefox").unwrap();
+    android.type_text("id:split-tunnel-app-search", "fire").unwrap();
+    android.wait_for("text:Firefox").unwrap();
+    android
+        .wait_for_gone("id:split-tunnel-installed-list >> text:Chrome", GONE_TIMEOUT)
+        .unwrap();
+    android
+        .press("id:split-tunnel-installed-list >> text:Firefox")
+        .unwrap();
+    // Persisted manual entry from step 1 (`com.huawei.hmos.browser`) + newly selected OS app (`Firefox`)
+    android.wait_for("已配置应用 (2)").unwrap();
+    android.wait_for("id:split-tunnel-clear-all-btn").unwrap();
+    android.press("id:split-tunnel-clear-all-btn").unwrap();
+    android.wait_for("已配置应用 (0)").unwrap();
+
+    drop(android);
+
+    // 3. HarmonyOS 2-in-1 Desktop PC: Settings -> Privacy & Backup -> Split Tunneling fallback
+    let mut hm_pc = start_viewport(
+        1360.0,
+        840.0,
+        Os::Linux,
+        Some("harmonyos"),
+        Idiom::Desktop,
+        ReservedRegions::NONE,
+    );
+    hm_pc.wait_for("id:shell-desktop").unwrap();
+    hm_pc.press_key("mod+,").unwrap();
+    hm_pc.wait_for("id:desktop-prefs-window").unwrap();
+    hm_pc.press("id:prefs-cat-privacy").unwrap();
+    hm_pc.wait_for("应用分流").unwrap();
+    hm_pc.press("id:prefs-detail-pane >> text:绕过所选").unwrap();
+    hm_pc
+        .wait_for("id:split-tunnel-unavailable-notice")
+        .unwrap();
+    hm_pc.wait_for("id:split-tunnel-bundle-input").unwrap();
+    hm_pc
+        .type_text("id:split-tunnel-bundle-input", "com.huawei.hmos.files")
+        .unwrap();
+    hm_pc.press("id:split-tunnel-add-btn").unwrap();
+    hm_pc.wait_for("text:com.huawei.hmos.files").unwrap();
 }

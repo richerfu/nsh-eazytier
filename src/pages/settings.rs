@@ -17,7 +17,7 @@ use nsh_base::{SelectItem, button};
 use nsh_core::picker::FilePickRequest;
 use nsh_core::prelude::*;
 
-use crate::platform::TargetPlatform;
+use crate::platform::{InstalledAppEntry, InstalledAppsState, TargetPlatform};
 #[cfg(all(
     feature = "update",
     any(
@@ -38,13 +38,13 @@ use crate::state::telemetry::format_bytes;
 use crate::state::{AppUpdateState, RelaunchStrategy};
 use crate::state::{AppStore, DiagnosticsSubTab, PhoneRoute, SettingsCategory, ToastKind};
 use crate::ui::theme::{
-    self, AccentPreset, DeviceForm, Tone, apply_accent_preset, font_size, radius, space,
+    self, AccentPreset, DeviceForm, Tone, apply_accent_preset, font_size, mono_font, radius, space,
 };
 use crate::ui::{
     ButtonKind, ButtonSize, Icon, SegmentOption, alert_banner, app_button, app_button_icon,
-    app_button_loading, app_checkbox, app_input, app_select, card, hairline, icon,
-    inset_disclosure_row, inset_group, kv_row, loading_spinner, mobile_card, motion, section_head,
-    segmented_control, status_pill, switch_row,
+    app_button_loading, app_checkbox, app_input, app_select, app_validated_input, card, hairline,
+    icon, icon_button, inset_disclosure_row, inset_group, kv_row, loading_spinner, mobile_card,
+    motion, section_head, segmented_control, status_pill, switch_row,
 };
 
 const PREFS_SIDEBAR_W: f32 = 192.0;
@@ -1986,10 +1986,521 @@ pub fn phone_settings_privacy_page(store: AppStore) -> AnyElement {
 // ============================================================================
 
 fn split_tunnel_section(store: AppStore, is_phone: bool) -> View {
-    let apps = store.list_installed_apps();
+    store.ensure_installed_apps_loaded();
+
+    let is_zh = store.language() == Language::ZhCn;
+    let is_harmony = store.target_platform().is_harmonyos();
+    let manual_draft = signal(String::new());
+    let manual_error = signal(None::<String>);
+    let app_search = signal(String::new());
+
+    let submit_manual = move || {
+        let raw = manual_draft.get_untracked();
+        match store.add_split_tunnel_bundle_ids(&raw) {
+            Ok(_) => {
+                batch(|| {
+                    manual_draft.set(String::new());
+                    manual_error.set(None);
+                });
+            }
+            Err(err) => {
+                manual_error.set(Some(err));
+            }
+        }
+    };
+
+    let surface = move || {
+        if is_phone {
+            mobile_card()
+        } else {
+            card().overflow_hidden()
+        }
+    };
+
+    let active_rules_panel = when(
+        move || store.settings.get().split_tunnel.mode != SplitTunnelMode::AllApps,
+        move || {
+            // 1. OS-restriction notice whenever the platform restricts installed app enumeration.
+            let unavailable_notice = when(
+        move || {
+            matches!(
+                store.installed_apps.get(),
+                InstalledAppsState::Restricted { .. }
+            )
+        },
+        move || {
+            let refresh_action: Option<AnyElement> = (!is_harmony).then(|| {
+                app_button_icon(
+                    ButtonKind::Default,
+                    ButtonSize::Sm,
+                    Icon::Refresh,
+                    move || {
+                        SharedString::from(if store.language() == Language::ZhCn {
+                            "重试获取"
+                        } else {
+                            "Retry"
+                        })
+                    },
+                    move || store.refresh_installed_apps(),
+                )
+                .test_id("split-tunnel-refresh-btn")
+                .into_element()
+            });
+
+            alert_banner(
+                Tone::Info,
+                move || {
+                    let zh = store.language() == Language::ZhCn;
+                    let has_partial = matches!(
+                        store.installed_apps.get(),
+                        InstalledAppsState::Restricted { ref detected, .. } if !detected.is_empty()
+                    );
+                    SharedString::from(if is_harmony {
+                        if zh {
+                            "受 HarmonyOS 系统权限限制，三方应用无法获取设备已安装应用列表。请在下方手动输入目标应用的包名（Bundle Name，如 com.huawei.hmos.browser、com.tencent.wechat）。"
+                        } else {
+                            "HarmonyOS restricts third-party apps from reading installed apps. Enter target Bundle Names manually below (e.g. com.huawei.hmos.browser, com.tencent.wechat)."
+                        }
+                    } else if has_partial {
+                        if zh {
+                            "系统仅返回了部分可见应用；未显示的应用可在下方手动输入包名添加。"
+                        } else {
+                            "Only partially visible apps were returned by the OS; enter any unlisted package name manually below."
+                        }
+                    } else if zh {
+                        "当前系统未返回已安装应用列表（可能受应用可见性限制）。请手动输入应用包名（Package Name，如 com.android.chrome、com.tencent.mm）。"
+                    } else {
+                        "Installed apps could not be enumerated on this device. Enter package names manually below (e.g. com.android.chrome, com.tencent.mm)."
+                    })
+                },
+                refresh_action,
+            )
+            .test_id("split-tunnel-unavailable-notice")
+        },
+    );
+
+    // 2. Manual Bundle Name / Package Name entry (available on ALL split-tunnel platforms).
+    let manual_card = surface()
+        .test_id("split-tunnel-manual-card")
+        .p(px(14.0))
+        .gap(px(8.0))
+        .child(
+            text(move || {
+                if store.language() == Language::ZhCn {
+                    if is_harmony {
+                        "手动添加应用包名 (Bundle Name)"
+                    } else {
+                        "手动添加应用包名 (Package Name)"
+                    }
+                } else if is_harmony {
+                    "Add App Bundle Name Manually"
+                } else {
+                    "Add App Package Name Manually"
+                }
+            })
+            .text_size(px(font_size::CONTROL))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::fg),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    app_validated_input(
+                        move || SharedString::from(manual_draft.get()),
+                        move || {
+                            SharedString::from(if store.language() == Language::ZhCn {
+                                if is_harmony {
+                                    "如 com.tencent.wechat（逗号/换行可批量）"
+                                } else {
+                                    "如 com.android.chrome（逗号/换行可批量）"
+                                }
+                            } else if is_harmony {
+                                "e.g. com.tencent.wechat (comma or newline)"
+                            } else {
+                                "e.g. com.android.chrome (comma or newline)"
+                            })
+                        },
+                        false,
+                        true,
+                        move || manual_error.get().map(SharedString::from),
+                        move |v| {
+                            batch(|| {
+                                manual_draft.set(v);
+                                if manual_error.get_untracked().is_some() {
+                                    manual_error.set(None);
+                                }
+                            });
+                        },
+                    )
+                    .test_id("split-tunnel-bundle-input")
+                    .flex_1()
+                    .min_w(px(0.0)),
+                )
+                .child(
+                    app_button_icon(
+                        ButtonKind::Primary,
+                        ButtonSize::Md,
+                        Icon::Plus,
+                        move || {
+                            SharedString::from(if store.language() == Language::ZhCn {
+                                "添加"
+                            } else {
+                                "Add"
+                            })
+                        },
+                        submit_manual,
+                    )
+                    .test_id("split-tunnel-add-btn"),
+                ),
+        )
+        .child(when(
+            move || manual_error.get().is_some(),
+            move || {
+                view()
+                    .test_id("split-tunnel-bundle-error")
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(icon(Icon::AlertCircle, 12.5, theme::status_error))
+                    .child(
+                        text(move || manual_error.get().unwrap_or_default())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(font_size::MICRO))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::status_error),
+                    )
+            },
+        ))
+        .child(
+            text(move || {
+                if store.language() == Language::ZhCn {
+                    "提示：支持一次粘贴多个包名，使用逗号、分号或换行分隔；留空时该分流列表不生效。"
+                } else {
+                    "Tip: Paste multiple package IDs separated by commas, semicolons, or newlines."
+                }
+            })
+            .text_size(px(font_size::MICRO))
+            .text_color(theme::muted_fg),
+        );
+
+    // 3. Configured Target Apps list (`settings.split_tunnel.bundle_ids`) — always visible & removable.
+    let configured_ids = computed(move || store.settings.get().split_tunnel.bundle_ids);
+    let configured_empty = computed(move || configured_ids.with(|v| v.is_empty()));
+
+    let lookup_app_name = move |bundle_id: &str| -> Option<String> {
+        store.installed_apps.with(|state| {
+            let list: &[InstalledAppEntry] = match state {
+                InstalledAppsState::Loaded(v) => v,
+                InstalledAppsState::Restricted { detected, .. } => detected,
+                InstalledAppsState::Loading => &[],
+            };
+            list.iter()
+                .find(|entry| entry.bundle_id == bundle_id)
+                .map(|entry| entry.display_name.clone())
+        })
+    };
+
+    let selected_section = view()
+        .test_id("split-tunnel-selected-list")
+        .w_full()
+        .gap(px(8.0))
+        .child(section_head(
+            move || {
+                let count = configured_ids.with(|v| v.len());
+                SharedString::from(if store.language() == Language::ZhCn {
+                    format!("已配置应用 ({count})")
+                } else {
+                    format!("Configured Apps ({count})")
+                })
+            },
+            Some(
+                when(
+                    move || !configured_empty.get(),
+                    move || {
+                        app_button(
+                            ButtonKind::Ghost,
+                            ButtonSize::Xs,
+                            move || {
+                                SharedString::from(if store.language() == Language::ZhCn {
+                                    "清空"
+                                } else {
+                                    "Clear"
+                                })
+                            },
+                            move || store.clear_split_tunnel_bundle_ids(),
+                        )
+                        .test_id("split-tunnel-clear-all-btn")
+                    },
+                )
+                .into_element(),
+            ),
+        ))
+        .child(
+            when(configured_empty, move || {
+                surface().p(px(14.0)).child(
+                    text(move || {
+                        if store.language() == Language::ZhCn {
+                            "尚未添加任何应用包名。可在上方手动输入添加，或从已检测应用列表勾选。"
+                        } else {
+                            "No apps configured yet. Add a bundle/package ID above or select from detected apps."
+                        }
+                    })
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(theme::muted_fg),
+                )
+            })
+            .otherwise(move || {
+                surface().p(px(8.0)).gap(px(4.0)).child(each(
+                    move || configured_ids.get(),
+                    |id| id.clone(),
+                    move |id_sig, _| {
+                        let bid_remove = id_sig.get_untracked();
+                        let bid_title = bid_remove.clone();
+                        let bid_mono = bid_remove.clone();
+                        let bid_is_custom = bid_remove.clone();
+                        let bid_has_name = bid_remove.clone();
+                        view()
+                            .test_id("split-tunnel-selected-row")
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(radius::INSET))
+                            .bg(theme::surface_inset)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        view()
+                                            .w_full()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                text(move || {
+                                                    lookup_app_name(&bid_title)
+                                                        .unwrap_or_else(|| bid_title.clone())
+                                                })
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .number_of_lines(1)
+                                                .text_size(px(font_size::CONTROL))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::fg),
+                                            )
+                                            .child(when(
+                                                move || lookup_app_name(&bid_is_custom).is_none(),
+                                                move || {
+                                                    status_pill(
+                                                        Tone::Neutral,
+                                                        move || {
+                                                            SharedString::from(
+                                                                if store.language()
+                                                                    == Language::ZhCn
+                                                                {
+                                                                    "手动"
+                                                                } else {
+                                                                    "Custom"
+                                                                },
+                                                            )
+                                                        },
+                                                        false,
+                                                    )
+                                                },
+                                            )),
+                                    )
+                                    .child(when(
+                                        move || lookup_app_name(&bid_has_name).is_some(),
+                                        move || {
+                                            text(bid_mono.clone())
+                                                .number_of_lines(1)
+                                                .font_family(mono_font())
+                                                .text_size(px(font_size::MICRO))
+                                                .text_color(theme::muted_fg)
+                                        },
+                                    )),
+                            )
+                            .child(
+                                icon_button(
+                                    Icon::Trash,
+                                    ButtonKind::Ghost,
+                                    true,
+                                    SharedString::from("Remove app"),
+                                    move || store.remove_split_tunnel_bundle_id(&bid_remove),
+                                )
+                                .test_id("split-tunnel-remove-btn"),
+                            )
+                    },
+                ))
+            }),
+        );
+
+    // 4. OS-provided Installed Apps Picker (only rendered when OS actually returns apps or is loading).
+    let os_apps = computed(move || match store.installed_apps.get() {
+        InstalledAppsState::Loaded(v) => v,
+        InstalledAppsState::Restricted { detected, .. } => detected,
+        InstalledAppsState::Loading => Vec::new(),
+    });
+    let is_loading_apps =
+        computed(move || matches!(store.installed_apps.get(), InstalledAppsState::Loading));
+    let has_os_apps = computed(move || !os_apps.with(|v| v.is_empty()));
+    let filtered_os_apps = computed(move || {
+        let kw = app_search.get().trim().to_ascii_lowercase();
+        os_apps.with(|list| {
+            list.iter()
+                .filter(|app| {
+                    kw.is_empty()
+                        || app.display_name.to_ascii_lowercase().contains(&kw)
+                        || app.bundle_id.to_ascii_lowercase().contains(&kw)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+
+    let os_apps_picker = when(is_loading_apps, move || {
+        surface()
+            .test_id("split-tunnel-loading")
+            .p(px(14.0))
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(loading_spinner(14.0, theme::status_info))
+            .child(
+                text(move || {
+                    if store.language() == Language::ZhCn {
+                        "正在获取已安装应用列表…"
+                    } else {
+                        "Loading installed apps…"
+                    }
+                })
+                .text_size(px(font_size::CAPTION))
+                .text_color(theme::muted_fg),
+            )
+    })
+    .otherwise(move || {
+        when(has_os_apps, move || {
+            view()
+                .test_id("split-tunnel-installed-list")
+                .w_full()
+                .gap(px(8.0))
+                .child(section_head(
+                    move || {
+                        let count = os_apps.with(|v| v.len());
+                        SharedString::from(if store.language() == Language::ZhCn {
+                            format!("设备已安装应用 ({count})")
+                        } else {
+                            format!("Installed Apps ({count})")
+                        })
+                    },
+                    Some(
+                        app_button_icon(
+                            ButtonKind::Ghost,
+                            ButtonSize::Xs,
+                            Icon::Refresh,
+                            move || {
+                                SharedString::from(if store.language() == Language::ZhCn {
+                                    "刷新"
+                                } else {
+                                    "Refresh"
+                                })
+                            },
+                            move || store.refresh_installed_apps(),
+                        )
+                        .test_id("split-tunnel-refresh-btn")
+                        .into_element(),
+                    ),
+                ))
+                .child(
+                    surface()
+                        .p(px(12.0))
+                        .gap(px(8.0))
+                        .child(
+                            app_input(
+                                move || SharedString::from(app_search.get()),
+                                move || {
+                                    SharedString::from(if store.language() == Language::ZhCn {
+                                        "按应用名或包名搜索…"
+                                    } else {
+                                        "Search by app name or package ID…"
+                                    })
+                                },
+                                false,
+                                false,
+                                move |v| app_search.set(v),
+                            )
+                            .test_id("split-tunnel-app-search"),
+                        )
+                        .child(
+                            scroll()
+                                .w_full()
+                                .max_h(px(280.0))
+                                .child(view().w_full().gap(px(6.0)).child(each(
+                                    move || filtered_os_apps.get(),
+                                    |app| app.bundle_id.clone(),
+                                    move |app_sig, _| {
+                                        let bid = app_sig.with_untracked(|a| a.bundle_id.clone());
+                                        let bid_toggle = bid.clone();
+                                        let title =
+                                            app_sig.with_untracked(|a| a.display_name.clone());
+                                        let sub = bid.clone();
+                                        app_checkbox(
+                                            SharedString::from(title),
+                                            Some(SharedString::from(sub)),
+                                            move || {
+                                                store
+                                                    .settings
+                                                    .get()
+                                                    .split_tunnel
+                                                    .bundle_ids
+                                                    .contains(&bid)
+                                            },
+                                            false,
+                                            move |checked| {
+                                                let target = bid_toggle.clone();
+                                                store.update_settings(|s| {
+                                                    if checked {
+                                                        if !s.split_tunnel.bundle_ids.contains(&target)
+                                                        {
+                                                            s.split_tunnel.bundle_ids.push(target);
+                                                        }
+                                                    } else {
+                                                        s.split_tunnel
+                                                            .bundle_ids
+                                                            .retain(|id| id != &target);
+                                                    }
+                                                });
+                                            },
+                                        )
+                                    },
+                                ))),
+                        ),
+                )
+        })
+    });
+
+            view()
+                .w_full()
+                .gap(px(14.0))
+                .child(unavailable_notice)
+                .child(manual_card)
+                .child(selected_section)
+                .child(os_apps_picker)
+        },
+    );
 
     if is_phone {
-        let is_zh = store.language() == Language::ZhCn;
         let mode_group = inset_group(
             Some(SharedString::from(if is_zh {
                 "分流模式"
@@ -2017,9 +2528,9 @@ fn split_tunnel_section(store: AppStore, is_phone: bool) -> View {
                         "Bypass Selected Apps"
                     },
                     Some(SharedString::from(if is_zh {
-                        "勾选的应用直连物理网络，不经过 VPN"
+                        "列表中的应用直连物理网络，不经过 VPN"
                     } else {
-                        "Checked apps bypass the VPN tunnel"
+                        "Listed apps bypass the VPN tunnel"
                     })),
                     move || {
                         store.settings.get().split_tunnel.mode == SplitTunnelMode::BypassSelected
@@ -2037,9 +2548,9 @@ fn split_tunnel_section(store: AppStore, is_phone: bool) -> View {
                         "Only Selected Apps"
                     },
                     Some(SharedString::from(if is_zh {
-                        "仅勾选的应用接入虚拟专网"
+                        "仅列表中的应用接入虚拟专网"
                     } else {
-                        "Only checked apps use the VPN tunnel"
+                        "Only listed apps use the VPN tunnel"
                     })),
                     move || store.settings.get().split_tunnel.mode == SplitTunnelMode::OnlySelected,
                     move || {
@@ -2051,121 +2562,70 @@ fn split_tunnel_section(store: AppStore, is_phone: bool) -> View {
             ],
         );
 
-        let apps_list = when(
-            move || store.settings.get().split_tunnel.mode != SplitTunnelMode::AllApps,
-            move || {
-                let mut col = mobile_card().p(px(14.0)).gap(px(6.0));
-                for (bundle_id, display_name) in apps.clone() {
-                    let bid = bundle_id.clone();
-                    let bid_toggle = bundle_id.clone();
-                    col = col.child(app_checkbox(
-                        SharedString::from(display_name),
-                        Some(SharedString::from(bundle_id)),
-                        move || {
-                            store
-                                .settings
-                                .get()
-                                .split_tunnel
-                                .bundle_ids
-                                .contains(&bid)
-                        },
-                        false,
-                        move |checked| {
-                            let target = bid_toggle.clone();
-                            store.update_settings(|s| {
-                                if checked {
-                                    if !s.split_tunnel.bundle_ids.contains(&target) {
-                                        s.split_tunnel.bundle_ids.push(target);
-                                    }
-                                } else {
-                                    s.split_tunnel.bundle_ids.retain(|id| id != &target);
-                                }
-                            });
-                        },
-                    ));
-                }
-                view()
-                    .w_full()
-                    .gap(px(8.0))
-                    .child(section_head(
-                        if is_zh { "目标应用" } else { "Target Apps" },
-                        None,
-                    ))
-                    .child(col)
-            },
-        );
-
-        return view().w_full().gap(px(18.0)).child(mode_group).child(apps_list);
+        return view()
+            .w_full()
+            .gap(px(16.0))
+            .child(mode_group)
+            .child(active_rules_panel);
     }
 
-    let mut content = card().p(px(14.0)).gap(px(12.0));
-
-    content = content
-        .child(segmented_control(
-            vec![
-                SegmentOption::new("all", "全部应用"),
-                SegmentOption::new("bypass", "绕过所选"),
-                SegmentOption::new("only", "仅代理所选"),
-            ],
-            move || {
-                SharedString::from(match store.settings.get().split_tunnel.mode {
-                    SplitTunnelMode::AllApps => "all",
-                    SplitTunnelMode::BypassSelected => "bypass",
-                    SplitTunnelMode::OnlySelected => "only",
+    let mode_card = card().p(px(14.0)).child(segmented_control(
+        vec![
+            SegmentOption::new("all", move || {
+                SharedString::from(if store.language() == Language::ZhCn {
+                    "全部应用"
+                } else {
+                    "All Apps"
                 })
-            },
-            true,
-            move |sel| {
-                let mode = match sel.as_ref() {
-                    "bypass" => SplitTunnelMode::BypassSelected,
-                    "only" => SplitTunnelMode::OnlySelected,
-                    _ => SplitTunnelMode::AllApps,
-                };
-                store.update_settings(|s| s.split_tunnel.mode = mode);
-            },
-        ))
-        .child(when(
-            move || store.settings.get().split_tunnel.mode != SplitTunnelMode::AllApps,
-            move || {
-                let mut col = view().w_full().gap(px(6.0));
-                for (bundle_id, display_name) in apps.clone() {
-                    let bid = bundle_id.clone();
-                    let bid_toggle = bundle_id.clone();
-                    col = col.child(app_checkbox(
-                        SharedString::from(display_name),
-                        Some(SharedString::from(bundle_id)),
-                        move || {
-                            store
-                                .settings
-                                .get()
-                                .split_tunnel
-                                .bundle_ids
-                                .contains(&bid)
-                        },
-                        false,
-                        move |checked| {
-                            let target = bid_toggle.clone();
-                            store.update_settings(|s| {
-                                if checked {
-                                    if !s.split_tunnel.bundle_ids.contains(&target) {
-                                        s.split_tunnel.bundle_ids.push(target);
-                                    }
-                                } else {
-                                    s.split_tunnel.bundle_ids.retain(|id| id != &target);
-                                }
-                            });
-                        },
-                    ));
-                }
-                col
-            },
-        ));
+            }),
+            SegmentOption::new("bypass", move || {
+                SharedString::from(if store.language() == Language::ZhCn {
+                    "绕过所选"
+                } else {
+                    "Bypass Selected"
+                })
+            }),
+            SegmentOption::new("only", move || {
+                SharedString::from(if store.language() == Language::ZhCn {
+                    "仅代理所选"
+                } else {
+                    "Only Selected"
+                })
+            }),
+        ],
+        move || {
+            SharedString::from(match store.settings.get().split_tunnel.mode {
+                SplitTunnelMode::AllApps => "all",
+                SplitTunnelMode::BypassSelected => "bypass",
+                SplitTunnelMode::OnlySelected => "only",
+            })
+        },
+        true,
+        move |sel| {
+            let mode = match sel.as_ref() {
+                "bypass" => SplitTunnelMode::BypassSelected,
+                "only" => SplitTunnelMode::OnlySelected,
+                _ => SplitTunnelMode::AllApps,
+            };
+            store.update_settings(|s| s.split_tunnel.mode = mode);
+        },
+    ));
 
     view()
         .w_full()
-        .gap(px(8.0))
-        .child(section_head("应用分流", None))
-        .child(content)
+        .gap(px(10.0))
+        .child(section_head(
+            move || {
+                SharedString::from(if store.language() == Language::ZhCn {
+                    "应用分流"
+                } else {
+                    "App Split Tunneling"
+                })
+            },
+            None,
+        ))
+        .child(mode_card)
+        .child(active_rules_panel)
 }
 
 fn about_section(store: AppStore, is_phone: bool) -> View {

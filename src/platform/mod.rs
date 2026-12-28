@@ -307,6 +307,152 @@ pub fn detect_target_platform() -> TargetPlatform {
     }
 }
 
+/// A single selectable application returned by the platform host for App Split Tunneling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledAppEntry {
+    pub bundle_id: String,
+    pub display_name: String,
+}
+
+/// Result of querying installed applications from the native OS host for App Split Tunneling.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InstalledAppsState {
+    /// Host query has not completed yet.
+    #[default]
+    Loading,
+    /// Native OS returned a full installed-app list (e.g. Android `PackageManager`).
+    Loaded(Vec<InstalledAppEntry>),
+    /// Native OS restricts or cannot enumerate installed applications (e.g. HarmonyOS sandbox
+    /// without `ohos.permission.GET_INSTALLED_BUNDLE_LIST`, or Android without package visibility).
+    /// `detected` holds any verified entries returned by the host (typically empty on HarmonyOS).
+    Restricted {
+        detected: Vec<InstalledAppEntry>,
+        reason: Option<String>,
+    },
+}
+
+/// Validates a HarmonyOS Bundle Name or Android Package Name (reverse-DNS identifier, e.g.
+/// `com.tencent.wechat`, `com.huawei.hmos.browser`, `org.mozilla.firefox`).
+pub fn is_valid_app_bundle_id(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.len() < 3 || s.len() > 128 || !s.contains('.') {
+        return false;
+    }
+    let mut segment_count = 0usize;
+    for seg in s.split('.') {
+        if seg.is_empty() {
+            return false;
+        }
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !first.is_ascii_alphabetic() {
+            return false;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return false;
+        }
+        segment_count += 1;
+    }
+    segment_count >= 2
+}
+
+/// Splits user-entered bundle/package IDs (comma, Chinese comma, semicolon, whitespace, or
+/// newline separated) into deduplicated `(valid, invalid)` vectors.
+pub fn parse_app_bundle_ids(raw: &str) -> (Vec<String>, Vec<String>) {
+    let mut valid = Vec::new();
+    let mut invalid = Vec::new();
+    for token in raw.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；')
+    }) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_valid_app_bundle_id(trimmed) {
+            if !valid.iter().any(|existing| existing == trimmed) {
+                valid.push(trimmed.to_string());
+            }
+        } else if !invalid.iter().any(|existing| existing == trimmed) {
+            invalid.push(trimmed.to_string());
+        }
+    }
+    (valid, invalid)
+}
+
+/// Parses a host `easytier.listInstalledApps` / `easytier.installedAppsResult` JSON payload.
+pub fn parse_installed_apps_reply(val: &serde_json::Value) -> InstalledAppsState {
+    let restricted_flag = val
+        .get("restricted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let reason = val
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let items = val
+        .get("apps")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+
+    let mut apps = Vec::new();
+    if let Some(arr) = items {
+        for item in arr {
+            let bundle_id = item
+                .get("bundleName")
+                .or_else(|| item.get("bundle_id"))
+                .or_else(|| item.get("bundleId"))
+                .or_else(|| item.get("packageName"))
+                .or_else(|| item.get("package_name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(bundle_id) = bundle_id else {
+                continue;
+            };
+            if apps
+                .iter()
+                .any(|existing: &InstalledAppEntry| existing.bundle_id == bundle_id)
+            {
+                continue;
+            }
+            let display_name = item
+                .get("label")
+                .or_else(|| item.get("displayName"))
+                .or_else(|| item.get("display_name"))
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(bundle_id)
+                .to_string();
+            apps.push(InstalledAppEntry {
+                bundle_id: bundle_id.to_string(),
+                display_name,
+            });
+        }
+    }
+    apps.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+            .then_with(|| a.bundle_id.cmp(&b.bundle_id))
+    });
+
+    if restricted_flag || apps.is_empty() {
+        InstalledAppsState::Restricted {
+            detected: apps,
+            reason,
+        }
+    } else {
+        InstalledAppsState::Loaded(apps)
+    }
+}
+
 /// Summary pushed to OS system tray, HarmonyOS Live View, or Android Quick Tile.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveStatusSnapshot {
@@ -800,5 +946,69 @@ mod tests {
         // Grace window absorbs self-VPN activation bearer flaps without scheduling a soft restart.
         wd.suppress_for(Duration::from_secs(3));
         assert_eq!(wd.observe(NetworkKind::Wifi), WatchdogAction::Ignore);
+    }
+
+    #[test]
+    fn validates_and_parses_split_tunnel_bundle_ids() {
+        assert!(is_valid_app_bundle_id("com.tencent.wechat"));
+        assert!(is_valid_app_bundle_id("com.huawei.hmos.browser"));
+        assert!(is_valid_app_bundle_id("org.mozilla.firefox_beta"));
+        assert!(is_valid_app_bundle_id("com.my-org.app2"));
+        assert!(!is_valid_app_bundle_id("wechat"));
+        assert!(!is_valid_app_bundle_id(".com.tencent.mm"));
+        assert!(!is_valid_app_bundle_id("com..mm"));
+        assert!(!is_valid_app_bundle_id("com.123.app"));
+        assert!(!is_valid_app_bundle_id("com.tencent. mm"));
+
+        let (valid, invalid) = parse_app_bundle_ids(
+            "com.tencent.wechat, com.huawei.hmos.browser\ncom.tencent.wechat; badid，com.android.chrome",
+        );
+        assert_eq!(
+            valid,
+            vec![
+                "com.tencent.wechat".to_string(),
+                "com.huawei.hmos.browser".to_string(),
+                "com.android.chrome".to_string(),
+            ]
+        );
+        assert_eq!(invalid, vec!["badid".to_string()]);
+    }
+
+    #[test]
+    fn parses_host_installed_apps_reply_for_loaded_and_restricted_states() {
+        let restricted_val = serde_json::json!({
+            "apps": [],
+            "restricted": true,
+            "reason": "harmonyos_sandbox",
+        });
+        assert_eq!(
+            parse_installed_apps_reply(&restricted_val),
+            InstalledAppsState::Restricted {
+                detected: Vec::new(),
+                reason: Some("harmonyos_sandbox".to_string()),
+            }
+        );
+
+        let loaded_val = serde_json::json!({
+            "apps": [
+                { "bundleName": "org.mozilla.firefox", "label": "Firefox" },
+                { "packageName": "com.android.chrome", "displayName": "Chrome" },
+                { "bundleName": "com.android.chrome", "label": "Duplicate" },
+            ],
+            "restricted": false,
+        });
+        assert_eq!(
+            parse_installed_apps_reply(&loaded_val),
+            InstalledAppsState::Loaded(vec![
+                InstalledAppEntry {
+                    bundle_id: "com.android.chrome".to_string(),
+                    display_name: "Chrome".to_string(),
+                },
+                InstalledAppEntry {
+                    bundle_id: "org.mozilla.firefox".to_string(),
+                    display_name: "Firefox".to_string(),
+                },
+            ])
+        );
     }
 }

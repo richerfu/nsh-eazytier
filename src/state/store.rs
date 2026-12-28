@@ -24,9 +24,10 @@ use nsh_core::prelude::*;
 use uuid::Uuid;
 
 use crate::platform::{
-    LiveStatusSnapshot, NetworkChangeWatchdog, OrphanRecoveryStatus, PlatformBridge,
-    PlatformCapabilities, SingleTunGuard, TargetPlatform, WatchdogAction,
-    create_platform_bridge_with_dir, detect_target_platform,
+    InstalledAppEntry, InstalledAppsState, LiveStatusSnapshot, NetworkChangeWatchdog,
+    OrphanRecoveryStatus, PlatformBridge, PlatformCapabilities, SingleTunGuard, TargetPlatform,
+    WatchdogAction, create_platform_bridge_with_dir, detect_target_platform, parse_app_bundle_ids,
+    parse_installed_apps_reply,
 };
 use crate::state::i18n::translate;
 use crate::state::telemetry::{apply_stale_heartbeat_guard, shared_tokio_runtime};
@@ -432,8 +433,10 @@ pub struct AppStore {
     ))]
     pub app_update_state: Signal<AppUpdateState>,
 
-    // Settings
+    // Settings & Split Tunneling App Enumeration
     pub settings: Signal<AppSettings>,
+    pub installed_apps: Signal<InstalledAppsState>,
+    installed_apps_requested: Signal<bool>,
 }
 
 /// Provides `store` in NSH reactive context for descendant shells and pages.
@@ -719,6 +722,8 @@ impl AppStore {
             ))]
             app_update_state: signal(AppUpdateState::Idle),
             settings: signal(persisted.settings),
+            installed_apps: signal(InstalledAppsState::Loading),
+            installed_apps_requested: signal(false),
         };
 
         store.apply_theme_preference();
@@ -909,6 +914,170 @@ impl AppStore {
 
     pub fn list_installed_apps(&self) -> Vec<(String, String)> {
         self.svc().platform.list_installed_apps()
+    }
+
+    /// Triggers an initial dynamic installed-app query once when entering Split Tunneling UI.
+    pub fn ensure_installed_apps_loaded(&self) {
+        if !self.platform_caps().supports_app_split_tunnel {
+            return;
+        }
+        if self.installed_apps_requested.get_untracked()
+            || !matches!(
+                self.installed_apps.get_untracked(),
+                InstalledAppsState::Loading
+            )
+        {
+            return;
+        }
+        self.refresh_installed_apps();
+    }
+
+    /// Queries the native mobile/HarmonyOS host (`easytier.listInstalledApps`) for installed apps,
+    /// transitioning honestly to [`InstalledAppsState::Restricted`] whenever the OS restricts
+    /// package enumeration (e.g. HarmonyOS sandbox or Android without `QUERY_ALL_PACKAGES`).
+    pub fn refresh_installed_apps(&self) {
+        if !self.platform_caps().supports_app_split_tunnel {
+            return;
+        }
+        self.installed_apps_requested.set(true);
+
+        let sync_apps: Vec<InstalledAppEntry> = self
+            .svc()
+            .platform
+            .list_installed_apps()
+            .into_iter()
+            .map(|(bundle_id, display_name)| InstalledAppEntry {
+                bundle_id,
+                display_name,
+            })
+            .collect();
+        if !sync_apps.is_empty() {
+            self.installed_apps.set(InstalledAppsState::Loaded(sync_apps));
+            return;
+        }
+
+        let default_reason = if self.target_platform.is_harmonyos() {
+            "harmonyos_sandbox".to_string()
+        } else {
+            "android_package_visibility".to_string()
+        };
+
+        if try_os().is_none() {
+            self.installed_apps.set(InstalledAppsState::Restricted {
+                detected: Vec::new(),
+                reason: Some(default_reason),
+            });
+            return;
+        }
+
+        self.installed_apps.set(InstalledAppsState::Loading);
+        let store = *self;
+        self.spawn_app(async move {
+            let mut options = nsh_core::host_channel::HostCallOptions::default();
+            options.timeout = Duration::from_secs(3);
+            match host_call_with("easytier.listInstalledApps", serde_json::json!({}), options).await
+            {
+                Ok(val) => {
+                    store.installed_apps.set(parse_installed_apps_reply(&val));
+                }
+                Err(_) => {
+                    // Preserve any asynchronous `easytier.installedAppsResult` reply already received.
+                    if matches!(
+                        store.installed_apps.get_untracked(),
+                        InstalledAppsState::Loading
+                    ) {
+                        store.installed_apps.set(InstalledAppsState::Restricted {
+                            detected: Vec::new(),
+                            reason: Some(default_reason),
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    /// Validates and appends one or more manually entered Bundle/Package IDs to
+    /// `settings.split_tunnel.bundle_ids`, returning `(added_count, duplicate_count)` or a
+    /// localized validation error message.
+    pub fn add_split_tunnel_bundle_ids(&self, raw: &str) -> Result<(usize, usize), String> {
+        let is_zh = self.language() == Language::ZhCn;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(if is_zh {
+                "请输入至少一个应用包名（如 com.tencent.wechat）".to_string()
+            } else {
+                "Enter at least one app bundle/package ID (e.g. com.tencent.wechat)".to_string()
+            });
+        }
+
+        let (valid, invalid) = parse_app_bundle_ids(trimmed);
+        if !invalid.is_empty() {
+            let preview = invalid.into_iter().take(2).collect::<Vec<_>>().join(", ");
+            return Err(if is_zh {
+                format!("包名格式无效：{preview}（需为类似 com.vendor.app 的反域名格式）")
+            } else {
+                format!("Invalid package ID: {preview} (expected reverse-DNS format like com.vendor.app)")
+            });
+        }
+        if valid.is_empty() {
+            return Err(if is_zh {
+                "未识别到有效的应用包名".to_string()
+            } else {
+                "No valid bundle/package ID found".to_string()
+            });
+        }
+
+        let mut added = 0usize;
+        let mut duplicates = 0usize;
+        self.update_settings(|s| {
+            for id in valid {
+                if s.split_tunnel.bundle_ids.contains(&id) {
+                    duplicates += 1;
+                } else {
+                    s.split_tunnel.bundle_ids.push(id);
+                    added += 1;
+                }
+            }
+        });
+
+        let msg = if added > 0 {
+            if is_zh {
+                format!("已添加 {added} 个分流应用包名")
+            } else {
+                format!("Added {added} app package ID(s)")
+            }
+        } else if is_zh {
+            "输入的包名已在分流列表中".to_string()
+        } else {
+            "Entered package ID(s) already configured".to_string()
+        };
+        self.show_toast(
+            "split-tunnel-add",
+            if added > 0 {
+                ToastKind::Success
+            } else {
+                ToastKind::Info
+            },
+            msg,
+        );
+        Ok((added, duplicates))
+    }
+
+    pub fn remove_split_tunnel_bundle_id(&self, bundle_id: &str) {
+        let target = bundle_id.to_string();
+        self.update_settings(|s| {
+            s.split_tunnel.bundle_ids.retain(|id| id != &target);
+        });
+    }
+
+    pub fn clear_split_tunnel_bundle_ids(&self) {
+        self.update_settings(|s| s.split_tunnel.bundle_ids.clear());
+        let msg = if self.language() == Language::ZhCn {
+            "已清空分流应用列表"
+        } else {
+            "Cleared split tunnel app list"
+        };
+        self.show_toast("split-tunnel-clear", ToastKind::Info, msg);
     }
 
     // ------------------------------------------------------------------------
@@ -2005,6 +2174,10 @@ impl AppStore {
                     },
                 );
             }
+
+            on_host_event("easytier.installedAppsResult", move |val| {
+                store.installed_apps.set(parse_installed_apps_reply(val));
+            });
 
             on_host_event("easytier.importConfig", move |val| {
                 let force_connect = val

@@ -432,16 +432,11 @@ impl PlatformBridge for HarmonyOsBridge {
     }
 
     fn list_installed_apps(&self) -> Vec<(String, String)> {
-        // Representative HarmonyOS system & common packages for Split Tunneling picker
-        // until the host returns dynamic `bundleManager.getAllBundleInfo()` entries.
-        vec![
-            ("com.huawei.hmos.browser".into(), "华为浏览器".into()),
-            ("com.tencent.wechat".into(), "微信 (WeChat)".into()),
-            ("com.ss.android.ugc.aweme".into(), "抖音".into()),
-            ("tv.danmaku.bili".into(), "哔哩哔哩".into()),
-            ("com.huawei.hmos.files".into(), "文件管理".into()),
-            ("com.example.sshclient".into(), "SSH 终端".into()),
-        ]
+        // Non-system HarmonyOS apps cannot call `bundleManager.getAllBundleInfo()`
+        // (`ohos.permission.GET_INSTALLED_BUNDLE_LIST` is restricted). Never return hardcoded
+        // placeholder packages; `AppStore::refresh_installed_apps()` queries `easytier.listInstalledApps`
+        // dynamically and falls back to manual Bundle Name entry when restricted.
+        Vec::new()
     }
 
     fn is_anti_peep_active(&self) -> bool {
