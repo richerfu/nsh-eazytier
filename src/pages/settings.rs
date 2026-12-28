@@ -1295,12 +1295,17 @@ fn phone_settings(store: AppStore) -> AnyElement {
                             },
                             move || {
                                 let count = store.log_entries.with(|v| v.len());
+                                let paused = store.log_paused.get();
                                 SharedString::from(if is_zh {
-                                    if count == 0 {
+                                    if paused {
+                                        format!("已暂停 · {count} 条")
+                                    } else if count == 0 {
                                         "实时日志与时间线".to_string()
                                     } else {
                                         format!("{count} 条日志")
                                     }
+                                } else if paused {
+                                    format!("Paused · {count}")
                                 } else if count == 0 {
                                     "Live stream".to_string()
                                 } else {

@@ -389,6 +389,7 @@ pub struct AppStore {
     pub log_levels: Signal<Vec<LogLevel>>,
     pub log_source: Signal<Option<LogSource>>,
     pub log_paused: Signal<bool>,
+    pub log_paused_pending: Signal<usize>,
     pub log_instance_filter: Signal<Option<Uuid>>,
     pub expanded_event_ids: Signal<HashSet<u64>>,
     pub probe_busy: Signal<bool>,
@@ -678,6 +679,7 @@ impl AppStore {
             log_levels: signal(LogLevel::ALL_ACTIVE.to_vec()),
             log_source: signal(None),
             log_paused: signal(false),
+            log_paused_pending: signal(0),
             log_instance_filter: signal(None),
             expanded_event_ids: signal(HashSet::new()),
             probe_busy: signal(false),
@@ -2122,14 +2124,20 @@ impl AppStore {
                 // Drain core/tunnel logs into unified LogStore
                 let drained = svc.engine.sync_driver_logs();
                 if !drained.is_empty()
-                    && !store.log_paused.get_untracked()
                     && let Ok(mut ls) = svc.log_store.lock()
                 {
+                    let drained_count = drained.len();
                     for e in drained {
                         ls.push(e.level, e.source, e.instance_id, e.message);
                     }
-                    let all = ls.filter("", &[], None, None);
-                    store.log_entries.set(all);
+                    if !store.log_paused.get_untracked() {
+                        let all = ls.filter("", &[], None, None);
+                        store.log_entries.set(all);
+                    } else {
+                        store
+                            .log_paused_pending
+                            .update(|n| *n = n.saturating_add(drained_count));
+                    }
                 }
             }
         });
@@ -3904,16 +3912,39 @@ impl AppStore {
             if !self.log_paused.get_untracked() {
                 let all = ls.filter("", &[], None, None);
                 self.log_entries.set(all);
+            } else {
+                self.log_paused_pending.update(|n| *n = n.saturating_add(1));
             }
         }
+    }
+
+    pub fn toggle_log_paused(&self) {
+        let next_paused = !self.log_paused.get_untracked();
+        batch(|| {
+            self.log_paused.set(next_paused);
+            if !next_paused {
+                self.log_paused_pending.set(0);
+                if let Ok(ls) = self.svc().log_store.lock() {
+                    self.log_entries.set(ls.filter("", &[], None, None));
+                }
+            }
+        });
     }
 
     pub fn clear_logs(&self) {
         if let Ok(mut ls) = self.svc().log_store.lock() {
             ls.clear();
         }
-        self.log_entries.set(Vec::new());
-        self.show_toast("logs-clear", ToastKind::Info, "已清空内存日志");
+        batch(|| {
+            self.log_entries.set(Vec::new());
+            self.log_paused_pending.set(0);
+        });
+        let msg = if self.language() == Language::ZhCn {
+            "已清空内存日志"
+        } else {
+            "Cleared in-memory logs"
+        };
+        self.show_toast("logs-clear", ToastKind::Info, msg);
     }
 
     pub fn build_sanitized_diagnostic_bundle(&self) -> String {

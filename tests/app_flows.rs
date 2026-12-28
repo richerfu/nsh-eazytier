@@ -32,7 +32,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use easytier_gui::state::AppStore;
-use easytier_gui_core::ProfileStorage;
+use easytier_gui_core::{LogLevel, ProfileStorage};
 use nsh_core::geometry::{Bounds, Point, Points, Size};
 use nsh_core::platform::{Idiom, Os, ReservedRegion, ReservedRegionKind, ReservedRegions};
 use nsh_core::prelude::*;
@@ -125,6 +125,24 @@ fn EmptySeedApp() -> impl IntoElement {
         store.selected_id.get_untracked().is_none(),
         "last-profile deletion must clear selected_id"
     );
+    easytier_gui::root_app_with_store(store)
+}
+
+/// Test root component seeded with 260 log entries to verify bounded scrollable log viewport,
+/// newest-first ordering, zero clipped controls, and unmistakable pause/resume UX.
+#[component]
+fn FloodedLogsApp() -> impl IntoElement {
+    let store = AppStore::new();
+    for i in 1..=260 {
+        let lvl = match i % 4 {
+            0 => LogLevel::Warn,
+            1 => LogLevel::Info,
+            2 => LogLevel::Debug,
+            _ => LogLevel::Error,
+        };
+        store.push_app_log(lvl, None, format!("synthetic-flood-entry-{i:03}"));
+    }
+    store.toasts.set(Vec::new());
     easytier_gui::root_app_with_store(store)
 }
 
@@ -2289,4 +2307,161 @@ fn mobile_and_harmonyos_hide_and_disable_app_updates() {
         );
         app.press_key("escape").unwrap();
     }
+#[test]
+fn logs_and_events_secondary_page_layout_pause_state_and_bounded_scroll() {
+    let _guard = IsolatedStateGuard::acquire();
+
+    // 1. Narrow 360pt HarmonyOS Phone with 260 flooded logs:
+    let mut phone = start_viewport_with::<FloodedLogsApp>(
+        360.0,
+        780.0,
+        Os::Android,
+        Some("harmonyos"),
+        Idiom::Phone,
+        ReservedRegions::NONE,
+    );
+    phone.wait_for("id:shell-phone").unwrap();
+    phone.press("id:phone-tab-settings").unwrap();
+    phone.wait_for("id:phone-settings-row-logs").unwrap();
+    phone.press("id:phone-settings-row-logs").unwrap();
+    phone.wait_for("id:phone-page-settings-logs").unwrap();
+    phone.wait_for("id:settings-logs-events-panel").unwrap();
+
+    // Zero `role:tablist` on Phone L2 Logs & Events
+    assert!(
+        !phone
+            .screen()
+            .matches("id:phone-page-settings-logs >> role:tablist")
+            .unwrap()
+    );
+
+    // Every action button and filter group must be fully inside 360pt width with zero clipping:
+    for tid in [
+        "id:logs-recording-status",
+        "id:logs-pause-toggle",
+        "id:diag-clear-logs",
+        "id:diag-export-bundle",
+        "id:logs-level-filters",
+        "id:logs-source-filters",
+    ] {
+        let b = assert_visible_unclipped(&phone, tid, 44.0, 20.0);
+        assert!(
+            b.origin.x.0 >= 0.0 && b.origin.x.0 + b.size.width.0 <= 360.5,
+            "360pt Phone `{tid}` must fit cleanly without clipping: {b:?}"
+        );
+    }
+
+    // Newest entry appears right at top, count reflects 200 / 260, and log viewport stays bounded!
+    phone.wait_for("id:logs-count-summary").unwrap();
+    let count_texts = phone.screen().texts();
+    assert!(
+        count_texts
+            .iter()
+            .any(|t| t.contains("synthetic-flood-entry-260")),
+        "Newest log entry 260 must appear at top of log viewport, got {count_texts:?}"
+    );
+    assert!(
+        count_texts.iter().any(|t| t.contains("最新在前") && t.contains("200")),
+        "Phone log header must surface newest-first & bounded display count, got {count_texts:?}"
+    );
+    let log_vp = assert_visible_bounds(&phone, "id:logs-scroll-viewport", 280.0, 120.0);
+    assert!(
+        log_vp.size.height.0 <= 285.0,
+        "Phone log viewport must stay height-bounded even with 260 logs (got {log_vp:?})"
+    );
+    // Because log viewport is bounded, `事件流` below is NEVER pushed thousands of pixels down:
+    let ev_head = assert_visible_bounds(&phone, "text:事件流", 18.0, 12.0);
+    assert!(
+        ev_head.origin.y.0 < 760.0,
+        "Events section must stay reachable below bounded log console, got y={}",
+        ev_head.origin.y.0
+    );
+
+    // Pause / Resume state must be unmistakable (badge + banner + button label switch):
+    phone.wait_for("id:logs-recording-status >> text:记录中").unwrap();
+    assert!(!phone.screen().matches("id:logs-paused-banner").unwrap());
+    phone.press("id:logs-pause-toggle").unwrap();
+    phone.wait_for("id:logs-paused-banner").unwrap();
+    phone.wait_for("id:logs-recording-status >> text:已暂停").unwrap();
+    phone.wait_for("id:logs-pause-toggle >> text:继续记录").unwrap();
+    phone.press("id:logs-pause-toggle").unwrap();
+    phone
+        .wait_for_gone("id:logs-paused-banner", GONE_TIMEOUT)
+        .unwrap();
+    phone.wait_for("id:logs-recording-status >> text:记录中").unwrap();
+    phone.wait_for("id:logs-pause-toggle >> text:暂停").unwrap();
+
+    // 2. Desktop Preferences (`760x560`) with 260 flooded logs:
+    let mut desktop = start_viewport_with::<FloodedLogsApp>(
+        1360.0,
+        840.0,
+        Os::MacOs,
+        None,
+        Idiom::Desktop,
+        ReservedRegions::NONE,
+    );
+    desktop.wait_for("id:shell-desktop").unwrap();
+    desktop.press_key("mod+,").unwrap();
+    desktop.wait_for("id:desktop-prefs-window").unwrap();
+    desktop.press("id:prefs-cat-logs").unwrap();
+    desktop.wait_for("id:settings-logs-events-panel").unwrap();
+
+    let switcher_b = assert_visible_unclipped(&desktop, "id:settings-logs-switcher", 90.0, 24.0);
+    let status_b = assert_visible_unclipped(&desktop, "id:logs-recording-status", 40.0, 18.0);
+    let actions_b = assert_visible_unclipped(&desktop, "id:logs-quick-actions", 200.0, 24.0);
+    assert!(
+        switcher_b.origin.x.0 + switcher_b.size.width.0 <= status_b.origin.x.0 + 0.5,
+        "Desktop switcher must not overlap recording status pill: switcher={switcher_b:?}, status={status_b:?}"
+    );
+    assert!(
+        actions_b.origin.y.0 >= switcher_b.origin.y.0 + switcher_b.size.height.0 - 0.5,
+        "Desktop log quick actions must sit on their own clean row below switcher: switcher={switcher_b:?}, actions={actions_b:?}"
+    );
+    for tid in [
+        "id:logs-pause-toggle",
+        "id:diag-open-log-dir",
+        "id:diag-copy-log-path",
+        "id:diag-export-bundle",
+        "id:diag-clear-logs",
+    ] {
+        assert_visible_unclipped(&desktop, tid, 40.0, 22.0);
+    }
+    let desk_vp = assert_visible_bounds(&desktop, "id:logs-scroll-viewport", 300.0, 120.0);
+    assert!(
+        desk_vp.size.height.0 <= 305.0,
+        "Desktop log viewport must stay height-bounded with 260 logs (got {desk_vp:?})"
+    );
+    desktop.press("id:logs-pause-toggle").unwrap();
+    desktop.wait_for("id:logs-paused-banner").unwrap();
+    desktop.wait_for("id:logs-pause-toggle >> text:继续记录").unwrap();
+    desktop.press("id:logs-pause-toggle").unwrap();
+    desktop
+        .wait_for_gone("id:logs-paused-banner", GONE_TIMEOUT)
+        .unwrap();
+
+    // 3. Pad Portrait (`768x1024`) with 260 flooded logs:
+    let mut pad = start_viewport_with::<FloodedLogsApp>(
+        768.0,
+        1024.0,
+        Os::Android,
+        Some("harmonyos"),
+        Idiom::Pad,
+        ReservedRegions::NONE,
+    );
+    pad.wait_for("id:shell-pad-portrait").unwrap();
+    pad.press("id:pad-nav-settings").unwrap();
+    pad.wait_for("id:pad-settings-category-tabs").unwrap();
+    pad.press("id:pad-settings-category-tabs >> text:日志与诊断")
+        .unwrap();
+    pad.wait_for("id:settings-logs-events-panel").unwrap();
+    assert_visible_unclipped(&pad, "id:settings-logs-switcher", 90.0, 28.0);
+    assert_visible_unclipped(&pad, "id:logs-recording-status", 40.0, 18.0);
+    assert_visible_unclipped(&pad, "id:logs-pause-toggle", 48.0, 28.0);
+    assert_visible_unclipped(&pad, "id:diag-export-bundle", 80.0, 28.0);
+    assert_visible_unclipped(&pad, "id:diag-clear-logs", 56.0, 28.0);
+    let pad_vp = assert_visible_bounds(&pad, "id:logs-scroll-viewport", 300.0, 120.0);
+    assert!(
+        pad_vp.size.height.0 <= 365.0,
+        "Pad log viewport must stay height-bounded with 260 logs (got {pad_vp:?})"
+    );
 }
