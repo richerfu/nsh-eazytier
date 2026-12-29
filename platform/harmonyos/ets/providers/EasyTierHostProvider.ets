@@ -31,7 +31,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { harmonyShare, systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
-import { window } from '@kit.ArkUI';
+import { window, promptAction } from '@kit.ArkUI';
 import { NshHostReply, NshSurface } from '@nsh/harmonyos';
 import { EasyTierTrafficSnapshot, vpnContinuousTask } from '../vpnability/VpnContinuousTask';
 
@@ -39,6 +39,8 @@ const LOG_DOMAIN: number = 0x9527;
 const LOG_TAG: string = 'EasyTierHostBridge';
 const VPN_ABILITY_NAME: string = 'EasyTierVpnExtensionAbility';
 const VPN_STATE_COMMON_EVENT: string = 'com.eazytier.eazytier.event.VPN_STATE';
+
+interface PairPawsRequest { offer: string; }
 
 interface VpnStartPayload {
   instanceId: string;
@@ -337,6 +339,21 @@ export class EasyTierHostProvider {
     this.attachVpnObserverIfSupported();
     this.registerAbilityLifecycle();
 
+    this.surface.handle('easytier.pairPaws', (data: string | number | boolean | object | null, reply: NshHostReply): void => {
+      const request = data as PairPawsRequest;
+      const want: Want = {
+        bundleName: 'com.richerfu.paws', abilityName: 'EntryAbility',
+        parameters: { pawsMeshOffer: request.offer }
+      };
+      this.context.startAbility(want).then((): void => {
+        const ok: HostOkReply = { ok: true };
+        reply.resolve(ok);
+      }).catch((): void => {
+        promptAction.showToast({ message: '请先安装或更新 Paws' });
+        reply.reject('Unable to open Paws');
+      });
+    });
+
     this.surface.handle('easytier.vpnStart', (data: string | number | boolean | object | null, reply: NshHostReply): void => {
       const payload = (data ?? {}) as VpnStartPayload;
       this.handleVpnStart(payload)
@@ -437,6 +454,7 @@ export class EasyTierHostProvider {
     this.unregisterAbilityLifecycle();
 
     const names: string[] = [
+      'easytier.pairPaws',
       'easytier.vpnStart',
       'easytier.vpnStop',
       'easytier.vpnReconnect',

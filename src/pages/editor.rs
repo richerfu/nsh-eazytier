@@ -5740,9 +5740,9 @@ fn editor_coexistence_inline_panel(
         .child(
             text(move || {
                 if store.language() == Language::ZhCn {
-                    "连接后复制 Clash 规则，在 Paws 的「配置覆写 → 组网」中导入。请监听 127.0.0.1。鸿蒙版 Paws 还可转发 UDP、ping 和解析节点名（.et.net）。"
+                    "请监听 127.0.0.1。连接后进入连接详情，选择「授权给 Paws」。其他客户端可复制分流规则。"
                 } else {
-                    "Connect, then copy Clash rules into Paws → Overrides → Mesh. Bind to 127.0.0.1. Paws on HarmonyOS also supports UDP, ping and .et.net names."
+                    "Listen on 127.0.0.1. Open connection details to pair with Paws on HarmonyOS. Copy rules for other clients."
                 }
             })
             .text_size(px(font_size::MICRO))

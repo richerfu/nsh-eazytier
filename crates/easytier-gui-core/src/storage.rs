@@ -203,6 +203,13 @@ impl ProfileStorage {
     }
 
     pub fn delete_profile(&self, instance_id: Uuid) -> Result<()> {
+        // Reimporting a profile with the same UUID must require a new grant.
+        let grant = self.base_dir.join("runtime").join(format!("paws-{}", instance_id.simple()));
+        if let Err(error) = fs::remove_file(grant) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.into());
+            }
+        }
         let path = self.profile_path(instance_id);
         if path.exists() {
             fs::remove_file(&path)?;

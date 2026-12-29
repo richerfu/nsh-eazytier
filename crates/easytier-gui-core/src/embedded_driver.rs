@@ -550,6 +550,15 @@ impl EngineDriver for EmbeddedEasyTierDriver {
             flags.use_smoltcp = true;
             toml_cfg.set_flags(flags.clone());
         }
+        #[cfg(any(target_env = "ohos", all(test, unix)))]
+        let grant = paws::grant(&self.runtime_dir, cfg).filter(|_| resolved_tun_fd.is_none());
+        #[cfg(target_env = "ohos")]
+        if grant.is_some() {
+            // The private socket NIC is the only recipient for paired IP traffic.
+            flags.no_tun = false;
+            flags.use_smoltcp = true;
+            toml_cfg.set_flags(flags.clone());
+        }
         let mut is_no_tun = flags.no_tun || resolved_tun_fd.is_none() && cfg!(any(
             target_os = "ios",
             target_os = "android",
@@ -655,13 +664,13 @@ impl EngineDriver for EmbeddedEasyTierDriver {
         }
 
         #[cfg(any(target_env = "ohos", all(test, unix)))]
-        if is_no_tun && !cfg.flags.enable_tun
-            && let Some(port) = cfg.socks5_proxy.as_deref().and_then(paws::port)
-        {
-            match paws::Bridge::start(instance.clone(), port).await {
+        if is_no_tun && let Some((port, key)) = grant {
+            match paws::Bridge::start(manager.clone(), instance.clone(), cfg.clone(), port, key).await {
                 Ok(bridge) => { self.bridges.write().await.insert(cfg.instance_id, bridge); }
-                Err(error) => self.push_log(LogLevel::Warn, LogSource::Tunnel, Some(cfg.instance_id),
-                    format!("Paws UDP/ICMP/DNS unavailable on 127.0.0.1:{port}: {error}")),
+                Err(error) => {
+                    manager.delete_network_instances([cfg.instance_id]).await?;
+                    return Err(error).context("Could not open the Paws connection");
+                }
             }
         }
         self.configs.write().await.insert(cfg.instance_id, cfg.clone());
@@ -1983,7 +1992,7 @@ mod tests {
     use crate::toml_codec::generate_toml;
     use std::time::Duration;
 
-    fn make_isolated_test_profile(
+    pub(super) fn make_isolated_test_profile(
         name: &str,
         hostname: &str,
         ipv4: &str,
@@ -2296,9 +2305,6 @@ mod tests {
         let leased_ip_b =
             leased_ip_b.expect("Node B must complete P2P handshake and receive DHCP 10.188.88.x/24");
         assert!(leased_ip_b.starts_with("10.188.88."));
-
-        #[cfg(unix)]
-        super::paws::check_datagrams(socks_port).await;
 
         // 5. Send REAL TCP payload bytes through Node B's EasyTier `port_forward`
         //    (`127.0.0.1:pf_port` -> encrypted EasyTier mesh -> `10.188.88.1:echo_port` on Node A)!

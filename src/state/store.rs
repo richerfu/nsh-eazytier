@@ -3255,6 +3255,8 @@ impl AppStore {
         if self.connection_state_untracked(id).is_active_or_transitioning() {
             self.disconnect_network(id);
         }
+        #[cfg(target_env = "ohos")]
+        let _ = std::fs::remove_file(self.svc().storage.base_dir().join("runtime").join(format!("paws-{}", id.simple())));
         let _ = self.svc().storage.delete_profile(id);
         batch(|| {
             self.profiles.update(|list| {
@@ -4152,6 +4154,50 @@ impl AppStore {
             return None;
         }
         Some((ip, routes))
+    }
+
+    #[cfg(target_env = "ohos")]
+    pub fn pair_paws(&self, id: Uuid, allow: bool) {
+        let Some(cfg) = self.profile_by_id_untracked(id) else { return };
+        if !easytier_gui_core::is_vpn_coexistence_mode(&cfg) { return; }
+        let directory = self.svc().storage.base_dir().join("runtime");
+        let store = *self;
+        let zh = self.language() == Language::ZhCn;
+        self.spawn_app(async move {
+            let result = shared_tokio_runtime().spawn_blocking(move || -> std::io::Result<Option<String>> {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                use rand::RngCore;
+                let file = directory.join(format!("paws-{}", id.simple()));
+                if !allow {
+                    if file.exists() { std::fs::remove_file(file)?; }
+                    return Ok(None);
+                }
+                std::fs::create_dir_all(&directory)?;
+                let port = std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+                let mut key = [0u8; 32];
+                rand::rngs::OsRng.try_fill_bytes(&mut key).map_err(|_| std::io::Error::other("random source unavailable"))?;
+                let hex: String = key.iter().map(|v| format!("{v:02x}")).collect();
+                let grant = format!("{port}.{hex}");
+                let tmp = directory.join(format!(".grant-{}", Uuid::new_v4()));
+                let mut writer = std::fs::OpenOptions::new().mode(0o600).write(true).create_new(true).open(&tmp)?;
+                writer.write_all(grant.as_bytes())?;
+                std::fs::rename(tmp, file)?;
+                Ok(Some(format!("{}.{grant}", id.simple())))
+            }).await;
+            let Ok(Ok(grant)) = result else {
+                store.show_toast("paws-error", ToastKind::Warn, if zh { "无法更新授权，请重试" } else { "Could not change access. Try again." });
+                return;
+            };
+            if store.connection_state_untracked(id).is_connected() {
+                store.soft_reconnect(id);
+            }
+            if let Some(offer) = grant {
+                host_post("easytier.pairPaws", serde_json::json!({"offer":offer}));
+            } else {
+                store.show_toast("paws-revoked", ToastKind::Success, if zh { "已撤销 Paws 授权" } else { "Paws access revoked" });
+            }
+        });
     }
 
     /// Copies a ready-to-paste Clash / Mihomo / FlClash / Stash YAML rule snippet for `cfg`.

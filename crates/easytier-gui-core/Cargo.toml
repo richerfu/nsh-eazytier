@@ -38,6 +38,7 @@ full-transports = [
 kcp-proxy = ["embedded-easytier", "easytier/kcp"]
 
 [dependencies]
+snow.workspace = true
 easytier = { workspace = true, optional = true, features = [
     "aes-gcm",
     "dhcp-ipv4",

@@ -3786,6 +3786,22 @@ fn render_coexistence_details_card(store: AppStore, id: Uuid, is_phone: bool) ->
         )
         .child(buttons_row);
 
+    #[cfg(target_env = "ohos")]
+    let body = body
+        .child(text(move || if store.language() == Language::ZhCn {
+            "授权后重新连接此网络，允许 Paws 使用虚拟网卡并查看节点和路由。仅授权可信网络。"
+        } else {
+            "Reconnect this network to share its virtual interface, peers and routes with Paws. Only pair trusted networks."
+        }).text_size(px(font_size::CAPTION)).text_color(theme::muted_fg))
+        .child(view().w_full().flex_row().gap(px(8.0))
+            .child(crate::ui::app_button(ButtonKind::Primary, ButtonSize::Sm, move || SharedString::from(
+                if store.language() == Language::ZhCn { "授权给 Paws" } else { "Pair with Paws" }
+            ), move || store.pair_paws(id, true)).test_id("details-pair-paws").flex_1())
+            .child(crate::ui::app_button(ButtonKind::Default, ButtonSize::Sm, move || SharedString::from(
+                if store.language() == Language::ZhCn { "撤销授权" } else { "Revoke" }
+            ), move || store.pair_paws(id, false)).test_id("details-revoke-paws").flex_1()));
+
+
     if is_phone {
         view()
             .w_full()
