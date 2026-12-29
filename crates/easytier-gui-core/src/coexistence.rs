@@ -18,9 +18,6 @@ pub const DEFAULT_COEXISTENCE_SOCKS5_PORT: u16 = 10852;
 /// Default local SOCKS5 bind URI for VPN Coexistence Mode.
 pub const DEFAULT_COEXISTENCE_SOCKS5_URI: &str = "socks5://127.0.0.1:10852";
 
-/// Fallback EasyTier DHCP subnet CIDR advertised in rule templates before a live lease arrives.
-const DEFAULT_DHCP_SUBNET_CIDR: &str = "10.126.126.0/24";
-
 /// Returns `true` when `cfg` is configured for VPN Coexistence Mode (`enable_tun == false` and a
 /// non-empty local `socks5_proxy` listener is set).
 pub fn is_vpn_coexistence_mode(cfg: &NetworkConfig) -> bool {
@@ -103,10 +100,9 @@ fn push_unique_cidr(out: &mut Vec<String>, raw: &str) {
         .rsplit_once("->")
         .map(|(_, mapped)| mapped.trim())
         .unwrap_or(trimmed);
-    let normalized = mask_ipv4_cidr(candidate).unwrap_or_else(|| candidate.to_string());
-    if !normalized.contains('/') || normalized == "0.0.0.0/0" || normalized == "::/0" {
+    let Some(normalized) = mask_ipv4_cidr(candidate) else {
         return;
-    }
+    };
     if !out.iter().any(|existing| existing == &normalized) {
         out.push(normalized);
     }
@@ -120,19 +116,22 @@ pub fn collect_coexistence_cidrs(
 ) -> Vec<String> {
     let mut cidrs = Vec::new();
 
-    if let Some(live_ip) = runtime_ipv4 {
-        let with_prefix = if live_ip.contains('/') {
-            live_ip.to_string()
-        } else {
-            format!("{live_ip}/24")
-        };
-        push_unique_cidr(&mut cidrs, &with_prefix);
-    }
-    if let Some(ref static_ip) = cfg.ipv4 {
-        push_unique_cidr(&mut cidrs, static_ip);
-    }
-    if cidrs.is_empty() && cfg.dhcp == DhcpMode::Enabled {
-        cidrs.push(DEFAULT_DHCP_SUBNET_CIDR.to_string());
+    // A DHCP profile has no usable mesh route until it receives its lease.
+    // Never advertise a guessed /24 or a previous static address.
+    match &cfg.dhcp {
+        DhcpMode::BootstrapCidr(subnet) => {
+            push_unique_cidr(&mut cidrs, runtime_ipv4.filter(|ip| ip.contains('/')).unwrap_or(subnet));
+        }
+        DhcpMode::Enabled => {
+            if let Some(lease) = runtime_ipv4.filter(|ip| ip.contains('/')) {
+                push_unique_cidr(&mut cidrs, lease);
+            }
+        }
+        DhcpMode::Disabled => {
+            if let Some(ip) = cfg.ipv4.as_deref().or(runtime_ipv4) {
+                push_unique_cidr(&mut cidrs, ip);
+            }
+        }
     }
 
     for pn in &cfg.proxy_networks {
@@ -143,6 +142,9 @@ pub fn collect_coexistence_cidrs(
         push_unique_cidr(&mut cidrs, route);
     }
     for rr in runtime_routes {
+        if rr.is_exit_node {
+            continue;
+        }
         let target = rr.mapped_cidr.as_deref().unwrap_or(&rr.cidr);
         if !target.trim().is_empty() {
             push_unique_cidr(&mut cidrs, target);
@@ -198,7 +200,8 @@ pub fn generate_clash_mihomo_snippet(
     out.push_str("    type: socks5\n");
     out.push_str(&format!("    server: {host}\n"));
     out.push_str(&format!("    port: {port}\n"));
-    out.push_str("    udp: true\n\n");
+    // EasyTier 2.7.2 does not enable UDP ASSOCIATE on this gateway.
+    out.push_str("    udp: false\n\n");
     out.push_str("rules:\n");
     for cidr in cidrs {
         out.push_str(&format!("  - IP-CIDR,{cidr},{proxy_name},no-resolve\n"));
@@ -224,7 +227,8 @@ pub fn generate_sing_box_snippet(
                 "tag": tag,
                 "server": host,
                 "server_port": port,
-                "version": "5"
+                "version": "5",
+                "network": "tcp"
             }
         ],
         "route": {
@@ -367,6 +371,7 @@ mod tests {
         let clash = generate_clash_mihomo_snippet(&cfg, None, &runtime_routes);
         assert!(clash.contains("name: \"EasyTier-home-mesh\""));
         assert!(clash.contains("port: 15555"));
+        assert!(clash.contains("udp: false"));
         assert!(clash.contains("IP-CIDR,10.144.144.0/24,EasyTier-home-mesh,no-resolve"));
         assert!(clash.contains("IP-CIDR,10.20.10.0/24,EasyTier-home-mesh,no-resolve"));
         assert!(clash.contains("IP-CIDR,172.20.0.0/16,EasyTier-home-mesh,no-resolve"));
@@ -375,6 +380,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&sb).unwrap();
         assert_eq!(parsed["outbounds"][0]["server_port"], 15555);
         assert_eq!(parsed["outbounds"][0]["type"], "socks");
+        assert_eq!(parsed["outbounds"][0]["network"], "tcp");
         assert!(parsed["route"]["rules"][0]["ip_cidr"]
             .as_array()
             .unwrap()
@@ -384,6 +390,19 @@ mod tests {
         let bypass = generate_desktop_bypass_snippet(&cfg, None, &runtime_routes);
         assert!(bypass.contains("10.144.144.0/24"));
         assert!(bypass.contains("DOMAIN,public.easytier.cn,DIRECT"));
+    }
+
+    #[test]
+    fn waits_for_dhcp_and_preserves_actual_network_prefix() {
+        let mut cfg = NetworkConfig::default();
+        enable_vpn_coexistence_mode(&mut cfg, None);
+        cfg.routes = vec!["0.0.0.0/0".into(), "::/0".into(), "bad/24".into()];
+        assert!(collect_coexistence_cidrs(&cfg, None, &[]).is_empty());
+        assert!(collect_coexistence_cidrs(&cfg, Some("10.11.12.13"), &[]).is_empty());
+        assert_eq!(
+            collect_coexistence_cidrs(&cfg, Some("10.11.12.13/20"), &[]),
+            ["10.11.0.0/20"]
+        );
     }
 
     #[test]

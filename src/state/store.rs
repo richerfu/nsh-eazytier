@@ -4127,9 +4127,38 @@ impl AppStore {
             .unwrap_or_default()
     }
 
+    fn proxy_rule_context(
+        &self,
+        cfg: &NetworkConfig,
+    ) -> Option<(Option<String>, Vec<easytier_gui_core::SubnetRouteEntry>)> {
+        let (ip, routes) = self.resolve_coexistence_context(cfg);
+        let zh = self.language() == Language::ZhCn;
+        if cfg.socks5_proxy.as_deref().and_then(easytier_gui_core::parse_socks5_host_port)
+            .is_none_or(|(_, port)| port == 0)
+        {
+            self.show_toast("coexist-port", ToastKind::Warn, if zh {
+                "请填写有效的 SOCKS5 监听地址和端口"
+            } else {
+                "Enter a valid SOCKS5 address and port"
+            });
+            return None;
+        }
+        if easytier_gui_core::collect_coexistence_cidrs(cfg, ip.as_deref(), &routes).is_empty() {
+            self.show_toast("coexist-wait", ToastKind::Warn, if zh {
+                "请先连接并等待分配虚拟网段"
+            } else {
+                "Connect and wait for a mesh subnet before copying"
+            });
+            return None;
+        }
+        Some((ip, routes))
+    }
+
     /// Copies a ready-to-paste Clash / Mihomo / FlClash / Stash YAML rule snippet for `cfg`.
     pub fn copy_coexistence_clash_rules(&self, cfg: &NetworkConfig) {
-        let (live_ip, live_routes) = self.resolve_coexistence_context(cfg);
+        let Some((live_ip, live_routes)) = self.proxy_rule_context(cfg) else {
+            return;
+        };
         let snippet = generate_clash_mihomo_snippet(cfg, live_ip.as_deref(), &live_routes);
         let msg = if self.language() == Language::ZhCn {
             "已复制 Clash / Mihomo 共存分流规则"
@@ -4141,7 +4170,9 @@ impl AppStore {
 
     /// Copies a ready-to-paste sing-box JSON rule snippet for `cfg`.
     pub fn copy_coexistence_singbox_rules(&self, cfg: &NetworkConfig) {
-        let (live_ip, live_routes) = self.resolve_coexistence_context(cfg);
+        let Some((live_ip, live_routes)) = self.proxy_rule_context(cfg) else {
+            return;
+        };
         let snippet = generate_sing_box_snippet(cfg, live_ip.as_deref(), &live_routes);
         let msg = if self.language() == Language::ZhCn {
             "已复制 sing-box 共存分流规则"
