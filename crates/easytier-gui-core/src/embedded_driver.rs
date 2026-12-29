@@ -65,6 +65,9 @@ use crate::model::{
     VpnPortalClientInfo, VpnPortalClientState, VpnPortalInfo,
 };
 
+#[cfg(any(target_env = "ohos", all(test, unix)))]
+mod paws;
+
 const MAX_RETAINED_EVENTS: usize = 128;
 const MAX_RETAINED_LOGS: usize = 512;
 
@@ -78,6 +81,8 @@ type PeerByteSampleMap = HashMap<(Uuid, u32), (Instant, u64, u64)>;
 /// OS System Service control (`launchctl`/`sc`/`systemctl`).
 pub struct EmbeddedEasyTierDriver {
     manager: OnceCell<Arc<NativeInstanceManager>>,
+    #[cfg(any(target_env = "ohos", all(test, unix)))]
+    bridges: RwLock<HashMap<Uuid, paws::Bridge>>,
     compact_mobile: bool,
     runtime_dir: PathBuf,
     rpc_portal: String,
@@ -105,6 +110,8 @@ impl EmbeddedEasyTierDriver {
     ) -> Self {
         Self {
             manager: OnceCell::new(),
+            #[cfg(any(target_env = "ohos", all(test, unix)))]
+            bridges: RwLock::new(HashMap::new()),
             compact_mobile,
             runtime_dir,
             rpc_portal,
@@ -436,7 +443,9 @@ impl EngineDriver for EmbeddedEasyTierDriver {
 
         // Clean up any stale instance under the same UUID so reconnects never hit AlreadyExists.
         if manager.instance(cfg.instance_id).is_some() {
-            let _ = manager.delete_network_instances([cfg.instance_id]).await;
+            manager.delete_network_instances([cfg.instance_id]).await?;
+            #[cfg(any(target_env = "ohos", all(test, unix)))]
+            self.bridges.write().await.remove(&cfg.instance_id);
         }
 
         // Parse TOML through real upstream EasyTier TomlConfigLoader!
@@ -645,6 +654,16 @@ impl EngineDriver for EmbeddedEasyTierDriver {
             is_no_tun = false;
         }
 
+        #[cfg(any(target_env = "ohos", all(test, unix)))]
+        if is_no_tun && !cfg.flags.enable_tun
+            && let Some(port) = cfg.socks5_proxy.as_deref().and_then(paws::port)
+        {
+            match paws::Bridge::start(instance.clone(), port).await {
+                Ok(bridge) => { self.bridges.write().await.insert(cfg.instance_id, bridge); }
+                Err(error) => self.push_log(LogLevel::Warn, LogSource::Tunnel, Some(cfg.instance_id),
+                    format!("Paws UDP/ICMP/DNS unavailable on 127.0.0.1:{port}: {error}")),
+            }
+        }
         self.configs.write().await.insert(cfg.instance_id, cfg.clone());
         self.effective_no_tun
             .write()
@@ -683,6 +702,8 @@ impl EngineDriver for EmbeddedEasyTierDriver {
                 .await
                 .with_context(|| format!("failed to stop EasyTier instance {instance_id}"))?;
         }
+        #[cfg(any(target_env = "ohos", all(test, unix)))]
+        self.bridges.write().await.remove(&instance_id);
         self.configs.write().await.remove(&instance_id);
         self.effective_no_tun.write().await.remove(&instance_id);
         self.pending_tun_fds.write().await.remove(&instance_id);
@@ -2275,6 +2296,9 @@ mod tests {
         let leased_ip_b =
             leased_ip_b.expect("Node B must complete P2P handshake and receive DHCP 10.188.88.x/24");
         assert!(leased_ip_b.starts_with("10.188.88."));
+
+        #[cfg(unix)]
+        super::paws::check_datagrams(socks_port).await;
 
         // 5. Send REAL TCP payload bytes through Node B's EasyTier `port_forward`
         //    (`127.0.0.1:pf_port` -> encrypted EasyTier mesh -> `10.188.88.1:echo_port` on Node A)!

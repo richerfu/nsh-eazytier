@@ -75,9 +75,18 @@ in Paws for the desired subscription. Import, check the port and subnets,
 preview and apply in rule mode. Paws manages the system VPN. EasyTier runs
 without a TUN device and handles TCP to the selected private IPv4 networks.
 
-Test a known TCP service on a peer by IP. A local SOCKS5 handshake only
-confirms that the listener is running. If the network prefix or port changes,
-update the values in Paws. UDP, ICMP and Magic DNS are outside this integration.
+For IPv4 UDP, ping and Magic DNS, enable **UDP, ping and Magic DNS** on
+the service in Paws. Older saved services keep their TCP-only behavior
+until enabled. The HarmonyOS companion uses UDP on the same loopback port
+number as the unauthenticated TCP listener. It forwards unfragmented UDP,
+relays ICMPv4 Echo and looks up peer IPv4 addresses from the live route
+table. Standard SOCKS5 exports remain TCP-only.
+
+Check the local listeners in Paws, then test a known service by both IP
+and hostname, for example `http://laptop.et.net:8080`. Peer lookups require
+UDP DNS through the system VPN and a matching subnet in Paws. A listener
+check alone cannot confirm that a peer is online. Update Paws if the port
+or prefix changes.
 
 ## Supported Platforms (`platform/`)
 
