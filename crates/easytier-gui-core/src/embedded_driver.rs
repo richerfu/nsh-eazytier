@@ -65,6 +65,9 @@ use crate::model::{
     VpnPortalClientInfo, VpnPortalClientState, VpnPortalInfo,
 };
 
+#[cfg(any(target_env = "ohos", all(test, unix)))]
+mod paws;
+
 const MAX_RETAINED_EVENTS: usize = 128;
 const MAX_RETAINED_LOGS: usize = 512;
 
@@ -78,6 +81,8 @@ type PeerByteSampleMap = HashMap<(Uuid, u32), (Instant, u64, u64)>;
 /// OS System Service control (`launchctl`/`sc`/`systemctl`).
 pub struct EmbeddedEasyTierDriver {
     manager: OnceCell<Arc<NativeInstanceManager>>,
+    #[cfg(any(target_env = "ohos", all(test, unix)))]
+    bridges: RwLock<HashMap<Uuid, paws::Bridge>>,
     compact_mobile: bool,
     runtime_dir: PathBuf,
     rpc_portal: String,
@@ -105,6 +110,8 @@ impl EmbeddedEasyTierDriver {
     ) -> Self {
         Self {
             manager: OnceCell::new(),
+            #[cfg(any(target_env = "ohos", all(test, unix)))]
+            bridges: RwLock::new(HashMap::new()),
             compact_mobile,
             runtime_dir,
             rpc_portal,
@@ -436,7 +443,9 @@ impl EngineDriver for EmbeddedEasyTierDriver {
 
         // Clean up any stale instance under the same UUID so reconnects never hit AlreadyExists.
         if manager.instance(cfg.instance_id).is_some() {
-            let _ = manager.delete_network_instances([cfg.instance_id]).await;
+            manager.delete_network_instances([cfg.instance_id]).await?;
+            #[cfg(any(target_env = "ohos", all(test, unix)))]
+            self.bridges.write().await.remove(&cfg.instance_id);
         }
 
         // Parse TOML through real upstream EasyTier TomlConfigLoader!
@@ -538,6 +547,15 @@ impl EngineDriver for EmbeddedEasyTierDriver {
                 toml_cfg.set_flags(flags.clone());
             }
         } else if flags.no_tun && !flags.use_smoltcp {
+            flags.use_smoltcp = true;
+            toml_cfg.set_flags(flags.clone());
+        }
+        #[cfg(any(target_env = "ohos", all(test, unix)))]
+        let grant = paws::grant(&self.runtime_dir, cfg).filter(|_| resolved_tun_fd.is_none());
+        #[cfg(target_env = "ohos")]
+        if grant.is_some() {
+            // The private socket NIC is the only recipient for paired IP traffic.
+            flags.no_tun = false;
             flags.use_smoltcp = true;
             toml_cfg.set_flags(flags.clone());
         }
@@ -645,6 +663,16 @@ impl EngineDriver for EmbeddedEasyTierDriver {
             is_no_tun = false;
         }
 
+        #[cfg(any(target_env = "ohos", all(test, unix)))]
+        if is_no_tun && let Some((port, key)) = grant {
+            match paws::Bridge::start(manager.clone(), instance.clone(), cfg.clone(), port, key).await {
+                Ok(bridge) => { self.bridges.write().await.insert(cfg.instance_id, bridge); }
+                Err(error) => {
+                    manager.delete_network_instances([cfg.instance_id]).await?;
+                    return Err(error).context("Could not open the Paws connection");
+                }
+            }
+        }
         self.configs.write().await.insert(cfg.instance_id, cfg.clone());
         self.effective_no_tun
             .write()
@@ -683,6 +711,8 @@ impl EngineDriver for EmbeddedEasyTierDriver {
                 .await
                 .with_context(|| format!("failed to stop EasyTier instance {instance_id}"))?;
         }
+        #[cfg(any(target_env = "ohos", all(test, unix)))]
+        self.bridges.write().await.remove(&instance_id);
         self.configs.write().await.remove(&instance_id);
         self.effective_no_tun.write().await.remove(&instance_id);
         self.pending_tun_fds.write().await.remove(&instance_id);
@@ -1962,7 +1992,7 @@ mod tests {
     use crate::toml_codec::generate_toml;
     use std::time::Duration;
 
-    fn make_isolated_test_profile(
+    pub(super) fn make_isolated_test_profile(
         name: &str,
         hostname: &str,
         ipv4: &str,

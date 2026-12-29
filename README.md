@@ -68,16 +68,23 @@
 
 ## Using EasyTier with Paws on HarmonyOS
 
-Enable VPN coexistence in the network editor, bind SOCKS5 to `127.0.0.1`,
-save and connect. Wait for DHCP to assign the virtual address and prefix.
-Copy the Clash or sing-box rules, then open **Settings → Overrides → Mesh**
-in Paws for the desired subscription. Import, check the port and subnets,
-preview and apply in rule mode. Paws manages the system VPN. EasyTier runs
-without a TUN device and handles TCP to the selected private IPv4 networks.
+Enable VPN coexistence in the network editor, save and connect. Wait for
+a virtual address. Open **Connection details → Authorize Paws**. This
+reconnects the network and sends a network-specific grant to the Paws
+app on this device. In Paws choose a subscription, select rule mode and
+open **Settings → Mesh**. Refresh, add the network, preview and apply.
 
-Test a known TCP service on a peer by IP. A local SOCKS5 handshake only
-confirms that the listener is running. If the network prefix or port changes,
-update the values in Paws. UDP, ICMP and Magic DNS are outside this integration.
+Paws owns the system VPN. EasyTier attaches a private mobile interface
+to the authorized network and shares its routes, peer statistics and
+DNS records over an authenticated loopback session. EasyTier keeps its
+own network credentials, transport settings and access controls. The
+Clash and sing-box exports are independent of the Paws integration.
+
+Check a known peer by address and by name, e.g. `http://laptop.et.net:8080`.
+Magic DNS requires UDP DNS requests through the system VPN. Paws only
+allows replies by default. Enable inbound access only for trusted peers.
+Revoke access in Connection details to close the interface. Removing the
+network from one Paws subscription leaves other subscriptions unchanged.
 
 ## Supported Platforms (`platform/`)
 
