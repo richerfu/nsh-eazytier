@@ -707,6 +707,10 @@ mod tests {
             sock.read_exact(&mut hdr).await.unwrap();
             assert_eq!(&hdr[0..3], &[0x16, 0x03, 0x01]);
             assert_eq!(hdr[5], 0x01); // ClientHello
+            // Drain the rest of the local test request before closing. macOS
+            // otherwise resets the connection with unread bytes in the socket.
+            let size = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            sock.read_exact(&mut vec![0; size - 1]).await.unwrap();
             // Minimal TLS 1.2 Handshake record header (ServerHello)
             sock.write_all(&[0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00])
                 .await

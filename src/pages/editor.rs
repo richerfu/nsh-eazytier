@@ -5740,9 +5740,9 @@ fn editor_coexistence_inline_panel(
         .child(
             text(move || {
                 if store.language() == Language::ZhCn {
-                    "共存代理监听地址 (SOCKS5)：在 Clash / Mihomo / sing-box 中将虚拟网段分流到此端口即可与现有 VPN 同时运行（注：UDP 场景建议使用服务端 VPN 入口 WireGuard）。"
+                    "连接后复制 Clash 规则，在 Paws 的「配置覆写 → 组网」中导入。仅支持 TCP，建议监听 127.0.0.1。"
                 } else {
-                    "Coexistence SOCKS5 listener: route mesh CIDRs in Clash / Mihomo / sing-box to this port to coexist with another VPN."
+                    "Connect, then copy Clash rules into Paws → Overrides → Mesh. TCP only. Bind to 127.0.0.1."
                 }
             })
             .text_size(px(font_size::MICRO))
